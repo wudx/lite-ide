@@ -521,7 +521,8 @@ test('models section switches providers, stores the API key locally and persists
 
   // Reset-to-defaults restores the preset base URL/model but keeps the key.
   await dialog.getByTestId('ai-base-url').fill('https://proxy.example.com/v4')
-  await dialog.getByRole('button', { name: '恢复默认' }).click()
+  // testid 精确定位：提交信息提示词的重置按钮可访问名同为「恢复默认」。
+  await dialog.getByTestId('ai-provider-reset').click()
   await expect(dialog.getByTestId('ai-base-url')).toHaveValue('https://api.z.ai/api/paas/v4')
   await expect(dialog.getByTestId('ai-model')).toHaveValue('glm-4.6')
   await expect(dialog.getByTestId('ai-api-key')).toHaveValue('sk-zai-test-456')

@@ -306,6 +306,7 @@ export function ModelSettings(props: ModelSettingsProps) {
           </div>
           <button
             type="button"
+            data-testid="ai-provider-reset"
             title={i18n.t('settings.models.resetDefaultsTitle')}
             class="mb-[1px] h-[28px] px-2 rounded-lg border border-[var(--border-panel)] bg-[var(--bg-subtle)] text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors flex items-center gap-1.5"
             onClick={() => {
