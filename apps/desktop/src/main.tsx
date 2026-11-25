@@ -26,6 +26,9 @@ import gitXlsxChunk from '../../../plugins/git/dist/xlsx.js?raw'
 import previewAudioManifest from '../../../plugins/preview-audio/plugin.json'
 import previewAudioSource from '../../../plugins/preview-audio/dist/plugin.js?raw'
 import previewAudioCss from '../../../plugins/preview-audio/dist/plugin.css?raw'
+import previewVideoManifest from '../../../plugins/preview-video/plugin.json'
+import previewVideoSource from '../../../plugins/preview-video/dist/plugin.js?raw'
+import previewVideoCss from '../../../plugins/preview-video/dist/plugin.css?raw'
 import previewFallbackManifest from '../../../plugins/preview-fallback/plugin.json'
 import previewFallbackSource from '../../../plugins/preview-fallback/dist/plugin.js?raw'
 import previewFallbackCss from '../../../plugins/preview-fallback/dist/plugin.css?raw'
@@ -96,6 +99,11 @@ const EMBEDDED_PLUGINS: EmbeddedPluginSource[] = [
     manifest: asManifest(previewAudioManifest),
     source: previewAudioSource,
     assets: { 'plugin.css': previewAudioCss },
+  },
+  {
+    manifest: asManifest(previewVideoManifest),
+    source: previewVideoSource,
+    assets: { 'plugin.css': previewVideoCss },
   },
   {
     manifest: asManifest(previewFallbackManifest),

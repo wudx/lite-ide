@@ -37,6 +37,7 @@ test('plugins section lists the catalog and installs the Hello Status plugin', a
   await expect(dialog.getByTestId('plugin-embedded-builtin.git')).toBeVisible()
   await expect(dialog.getByTestId('plugin-embedded-builtin.preview-markdown')).toBeVisible()
   await expect(dialog.getByTestId('plugin-embedded-builtin.preview-code')).toBeVisible()
+  await expect(dialog.getByTestId('plugin-embedded-builtin.preview-video')).toBeVisible()
   await expect(dialog.getByTestId('plugin-embedded-builtin.theme-nord')).toBeVisible()
   await expect(dialog.getByTestId('plugin-embedded-builtin.theme-gruvbox')).toBeVisible()
   await expect(dialog.getByTestId('plugin-embedded-builtin.theme-catppuccin-latte')).toBeVisible()

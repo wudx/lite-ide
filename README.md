@@ -57,6 +57,7 @@
   - **Markdown 富文本**：基于 `markdown-it` + `DOMPurify` 安全渲染，支持相对路径图片、SVG 图表与站内代码文件一键跳转；
   - **图片 / SVG**：棋盘格透明背景、滚轮缩放与拖拽平移；
   - **音频文件**：内置波形渲染与播放控制；
+  - **视频文件**：流式播放、循环与倍速控制，支持逐帧步进（`,` / `.` 前后一帧），MP4 / WebM / MOV / MKV 等容器；
   - **兜底元信息卡**：任意未知或二进制文件自动展示大小、编码与基础元信息，不会卡死编辑器。
 
 <table>
@@ -78,7 +79,7 @@
 - **多标签集成终端**：底部集成 `xterm.js` + `portable-pty` 原生终端，支持 `Ctrl+\`` 一键呼出或折叠，隐藏时保活运行中的命令输出。
 
 ### 4. 全插件化架构、多主题与双模式运行
-- **12 个内置插件按需启停**：Explorer、Search、Git、Terminal、4 个主题插件、5 个预览器均采用标准 `bundle` 格式加载，可在设置中自由启用或停用，也支持从本地文件夹安装第三方插件。
+- **13 个内置插件按需启停**：Explorer、Search、Git、Terminal、3 个主题插件、6 个预览器均采用标准 `bundle` 格式加载，可在设置中自由启用或停用，也支持从本地文件夹安装第三方插件。
 - **多主题与多语言**：内置 Default Dark、Nord、Gruvbox、Catppuccin Latte 多套配色，支持跟随系统与 `zh-CN` / `en-US` 实时切换。
 - **桌面端 + 浏览器双模式**：桌面端通过 Tauri IPC 调用原生能力；浏览器运行 `pnpm dev` 自动启用内置 Mock 后端与伪终端并预载示例项目，无需编译 Rust 即可快速体验或调试界面。
 
@@ -96,7 +97,7 @@ lite-ide/
 │   ├── kernel/         # 微内核、ProjectScope、ServiceKey DI、EventBus
 │   ├── plugin-sdk/     # 外部插件开发 SDK 与类型定义
 │   └── workbench/      # 工作台壳层、符号索引、代码导航与插件注册表
-├── plugins/            # 12 个内置插件（explorer, search, git, terminal, preview-*, theme-*）
+├── plugins/            # 13 个内置插件（explorer, search, git, terminal, preview-*, theme-*）
 ├── samples/plugins/    # 外部插件开发样例（classic & bundle 格式）
 ├── src-tauri/          # Rust 原生后端（文件安全校验、监听、PTY、插件管理）
 └── docs/screenshots/   # README 展示截图

@@ -521,6 +521,11 @@ pub fn detect_mime(path: &Path) -> String {
         Some("m4a") => "audio/mp4".into(),
         Some("weba") => "audio/webm".into(),
         Some("aiff" | "aif") => "audio/aiff".into(),
+        Some("mp4" | "m4v") => "video/mp4".into(),
+        Some("webm") => "video/webm".into(),
+        Some("ogv") => "video/ogg".into(),
+        Some("mov") => "video/quicktime".into(),
+        Some("mkv") => "video/x-matroska".into(),
         Some("vue" | "svelte" | "astro" | "zig" | "lua" | "nix" | "sql" | "sh" | "bash"
             | "zsh" | "ps1" | "bat" | "cmd" | "env" | "lock" | "ini" | "conf") => {
             "text/plain".into()
@@ -807,6 +812,16 @@ mod tests {
         assert_eq!(detect_mime(Path::new("lossless.flac")), "audio/flac");
         assert_eq!(detect_mime(Path::new("clip.m4a")), "audio/mp4");
         assert_eq!(detect_mime(Path::new("stream.weba")), "audio/webm");
+    }
+
+    #[test]
+    fn mime_detection_recognizes_video_extensions() {
+        assert_eq!(detect_mime(Path::new("clip.mp4")), "video/mp4");
+        assert_eq!(detect_mime(Path::new("anim.M4V")), "video/mp4");
+        assert_eq!(detect_mime(Path::new("stream.webm")), "video/webm");
+        assert_eq!(detect_mime(Path::new("movie.ogv")), "video/ogg");
+        assert_eq!(detect_mime(Path::new("take.mov")), "video/quicktime");
+        assert_eq!(detect_mime(Path::new("film.mkv")), "video/x-matroska");
     }
 
     #[test]

@@ -4,6 +4,7 @@ import FileCode2 from 'lucide-solid/icons/file-code-corner'
 import FileMusic from 'lucide-solid/icons/file-music'
 import FileTerminal from 'lucide-solid/icons/file-terminal'
 import FileText from 'lucide-solid/icons/file-text'
+import Film from 'lucide-solid/icons/film'
 import Folder from 'lucide-solid/icons/folder'
 import FolderOpen from 'lucide-solid/icons/folder-open'
 import Globe from 'lucide-solid/icons/globe'
@@ -11,7 +12,7 @@ import Image from 'lucide-solid/icons/image'
 import Palette from 'lucide-solid/icons/palette'
 import Settings from 'lucide-solid/icons/settings'
 import { createMemo, Match, Show, Switch } from 'solid-js'
-import { AUDIO_EXTS } from '../media'
+import { AUDIO_EXTS, VIDEO_EXTS } from '../media'
 
 export interface FileIconProps {
   name: string
@@ -76,6 +77,9 @@ export function FileIcon(props: FileIconProps) {
           </Match>
           <Match when={AUDIO_EXTS.has(ext())}>
             <FileMusic class="w-3.5 h-3.5 shrink-0 text-[var(--icon-audio)]" />
+          </Match>
+          <Match when={VIDEO_EXTS.has(ext())}>
+            <Film class="w-3.5 h-3.5 shrink-0 text-[var(--icon-video)]" />
           </Match>
           <Match when={CONFIG_EXTS.has(ext()) || props.name.startsWith('.')}>
             <Settings class="w-3.5 h-3.5 shrink-0 text-[var(--icon-config)]" />

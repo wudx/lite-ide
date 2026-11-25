@@ -1,6 +1,7 @@
 import { BUILTIN_PLUGIN_SAMPLES, builtinPluginCatalog } from './plugin-samples'
 import { fetchGithubPlugin, parseGithubPluginUrl } from './github-plugin'
 import { createMockShellSession, type MockShellSession } from './mock-terminal'
+import { DEMO_WEBM_BYTE_LENGTH, DEMO_WEBM_DATA_URL } from './mock-demo-video'
 import type {
   CatalogPlugin,
   DirEntry,
@@ -314,6 +315,13 @@ build_time,42,39,31
         byteLength: DEMO_WAV_BYTES.byteLength,
         dataUrl: DEMO_WAV_DATA_URL,
       },
+      'assets/demo-clip.webm': {
+        mime: 'video/webm',
+        isBinary: true,
+        content: '',
+        byteLength: DEMO_WEBM_BYTE_LENGTH,
+        dataUrl: DEMO_WEBM_DATA_URL,
+      },
       'assets/runtime.wasm': {
         mime: 'application/wasm',
         isBinary: true,
@@ -521,6 +529,17 @@ function inferMime(relPath: string): string {
     case 'aiff':
     case 'aif':
       return 'audio/aiff'
+    case 'mp4':
+    case 'm4v':
+      return 'video/mp4'
+    case 'webm':
+      return 'video/webm'
+    case 'ogv':
+      return 'video/ogg'
+    case 'mov':
+      return 'video/quicktime'
+    case 'mkv':
+      return 'video/x-matroska'
     case 'html':
     case 'htm':
       return 'text/html'

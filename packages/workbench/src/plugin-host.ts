@@ -12,7 +12,7 @@ import { DEFAULT_BUFFER_MAX_BYTES, EditorBufferKey, isUntitledPath } from './edi
 import { FileIcon } from './components/FileIcon'
 import { formatBytes } from './format'
 import { getI18n, I18nStateKey } from './i18n'
-import { isAudioExtension } from './media'
+import { isAudioExtension, isVideoExtension } from './media'
 import { CodeNavigationKey } from './navigation'
 import { baseNameOf, globToRegExp, joinNativePath, parentDirOf } from './paths'
 import { buildFileIndex, QuickOpenKey, WALK_CONCURRENCY } from './quick-open'
@@ -98,6 +98,7 @@ export function buildHostRequire(liteide: LiteideHostApi): HostRequire {
       globToRegExp,
       copyTextToClipboard,
       isAudioExtension,
+      isVideoExtension,
       FileIcon,
     },
   }
