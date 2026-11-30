@@ -485,7 +485,21 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
       e.preventDefault()
     }
 
+    // 浏览器原生查找键兜底压制（Ctrl+F/F3）。必须挂在冒泡阶段：CodeMirror 对
+    // defaultPrevented 的 keydown 直接忽略，若在 capture 阶段吞掉会连带废掉
+    // 编辑器自己的搜索面板；冒泡时机晚于编辑器（searchKeymap）、终端等组件
+    // 自身的处理，这里只拦截没人认领后剩下的浏览器默认行为（焦点在空白工作
+    // 区、文件树等场景时弹出的原生查找条）。
+    const suppressBrowserFind = (e: KeyboardEvent) => {
+      if (e.altKey) return
+      const mod = e.ctrlKey || e.metaKey
+      if ((mod && !e.shiftKey && e.key.toLowerCase() === 'f') || e.key === 'F3') {
+        e.preventDefault()
+      }
+    }
+
     window.addEventListener('keydown', handleKeyDown, true)
+    window.addEventListener('keydown', suppressBrowserFind)
     // 在冒泡阶段全局屏蔽浏览器/WebView 原生右键菜单，让组件和插件的自定义
     // onContextMenu 优先执行，其余未处理区域冒泡到此处后统一兜底拦截。
     window.addEventListener('contextmenu', handleContextMenu)
@@ -497,6 +511,7 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
     }
     onCleanup(() => {
       window.removeEventListener('keydown', handleKeyDown, true)
+      window.removeEventListener('keydown', suppressBrowserFind)
       window.removeEventListener('contextmenu', handleContextMenu)
       if (!isTauriEnvironment()) {
         window.removeEventListener('beforeunload', handleBeforeUnload)
