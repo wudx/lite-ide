@@ -158,7 +158,9 @@ function ChangeRow(props: ChangeRowProps) {
           : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
       }`}
       style={
-        props.depth ? { 'padding-left': `${8 + props.depth * 14}px` } : undefined
+        props.depth !== undefined
+          ? { 'padding-left': `${8 + props.depth * 14}px` }
+          : undefined
       }
       onClick={(e) => {
         if (props.onRowClick) props.onRowClick(props.entry, props.section, e)
@@ -166,6 +168,10 @@ function ChangeRow(props: ChangeRowProps) {
       }}
       onContextMenu={(e) => props.onRowContextMenu?.(props.entry, props.section, e)}
     >
+      {/* Tree mode: reserve the twistie slot so the icon stays in the folder-icon column. */}
+      <Show when={props.depth !== undefined}>
+        <span class="w-3.5 shrink-0" aria-hidden="true" />
+      </Show>
       <FileIcon name={name()} isDir={false} />
       <span class="truncate flex-1 leading-normal min-w-0">{name()}</span>
       <span

@@ -235,6 +235,46 @@ test('git panel toggles between list and tree views, collapses folders, and pers
   expect(consoleErrors).toEqual([])
 })
 
+test('git tree view aligns child rows under the parent folder icon column', async ({
+  page,
+}, testInfo) => {
+  const consoleErrors: string[] = []
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text())
+  })
+  page.on('pageerror', (err) => consoleErrors.push(String(err)))
+
+  await page.goto('/')
+  await expect(page.getByRole('tree')).toBeVisible()
+  await page.getByRole('button', { name: 'Git', exact: true }).click()
+
+  // Switch to tree mode: the `src` folder holds the nested App.tsx change.
+  await page.getByTestId('git-view-mode-toggle').click()
+  const srcDirRow = page.locator('[data-git-section="unstaged"][data-git-dir="src"]')
+  await expect(srcDirRow).toBeVisible()
+  const appRow = page.locator(`[data-git-section="unstaged"][data-git-path="${UNSTAGED_FILE}"]`)
+  await expect(appRow).toBeVisible()
+
+  // Folder icon = 2nd svg of the dir row (after the chevron); file icon = 1st svg.
+  const dirIconBox = await srcDirRow.locator('svg').nth(1).boundingBox()
+  const fileIconBox = await appRow.locator('svg').first().boundingBox()
+  expect(dirIconBox).not.toBeNull()
+  expect(fileIconBox).not.toBeNull()
+  // The child icon sits exactly one indent step (14px) right of the parent
+  // folder icon — never to the LEFT of it.
+  expect(fileIconBox!.x - dirIconBox!.x).toBeCloseTo(14, 0)
+
+  // Root-level file rows share the icon column with root-level folders too.
+  const readmeRow = page.locator(`[data-git-section="staged"][data-git-path="${STAGED_FILE}"]`)
+  await expect(readmeRow).toBeVisible()
+  const readmeIconBox = await readmeRow.locator('svg').first().boundingBox()
+  expect(readmeIconBox).not.toBeNull()
+  expect(readmeIconBox!.x - dirIconBox!.x).toBeCloseTo(0, 0)
+
+  await page.screenshot({ path: testInfo.outputPath('git-tree-align.png'), animations: 'disabled' })
+  expect(consoleErrors).toEqual([])
+})
+
 test('git panel tree view discards all changes inside a folder after confirmation', async ({
   page,
 }, testInfo) => {
