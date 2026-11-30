@@ -31,11 +31,13 @@ import {
 } from '../close-guards'
 import { copyTextToClipboard } from '../clipboard'
 import { EditorBufferKey, untitledDisplayNameOf } from '../editor-buffers'
+import { ExternalFilesKey, isExternalPath } from '../external-files'
 import { formatBytes } from '../format'
 import { getI18n } from '../i18n'
 import { joinNativePath } from '../paths'
 import { ProjectSelectionKey } from '../services'
 import { createTabDragReorder } from '../tab-drag'
+import { ExternalFileView } from './ExternalFileView'
 import { FileIcon } from './FileIcon'
 
 export interface PreviewHostProps {
@@ -91,8 +93,17 @@ function ShortcutHint(props: { keys: string; label: string }) {
 export function PreviewHost(props: PreviewHostProps) {
   const selection = props.scope.get(ProjectSelectionKey)
   const buffers = props.scope.tryGet(EditorBufferKey)
+  const externals = props.scope.tryGet(ExternalFilesKey)
   const i18n = getI18n(props.kernel)
   const providers = props.kernel.contributions('previewer.provider')
+
+  // Entry behind the selected "external:<n>" tab, if any. External files are
+  // shown by the built-in ExternalFileView instead of the previewer pipeline.
+  const externalEntry = createMemo(() => {
+    const path = selection.selectedPath()
+    if (!path || !externals || !isExternalPath(path)) return undefined
+    return externals.getEntry(path)
+  })
 
   const duplicateTabNames = createMemo(() => {
     const counts = new Map<string, number>()
@@ -115,10 +126,21 @@ export function PreviewHost(props: PreviewHostProps) {
   const pathSegments = createMemo(() => {
     const rel = selection.selectedPath()
     if (!rel) return []
+    // External tabs have no project-relative path; show the dropped file name.
+    if (isExternalPath(rel)) {
+      const entry = externalEntry()
+      return entry ? [entry.name] : []
+    }
     return rel.replace(/\\/g, '/').split('/').filter(Boolean)
   })
 
   const matchedProviders = createMemo(() => {
+    // External files never reach previewer providers: their content lives in
+    // memory, not behind the workspace backend. Guarded on the selected path
+    // (not on entry existence) so a released entry can't fall back into the
+    // provider pipeline and hit the backend with a virtual path.
+    const path = selection.selectedPath()
+    if (path && isExternalPath(path)) return []
     const meta = selection.fileMeta()
     if (!meta) return []
     return providers()
@@ -528,6 +550,15 @@ export function PreviewHost(props: PreviewHostProps) {
                 </For>
               </nav>
 
+              <Show when={externalEntry()}>
+                <span
+                  title={i18n.t('external.badgeTitle')}
+                  class="shrink-0 px-2 py-0.5 rounded-full bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-[10px] font-medium text-[var(--text-muted)] leading-normal"
+                >
+                  {i18n.t('external.badge')}
+                </span>
+              </Show>
+
               <Show when={selection.fileMeta()}>
                 {(meta) => (
                   <span class="shrink-0 text-[11px] text-[var(--text-muted)] tabular-nums flex items-center gap-1.5">
@@ -697,62 +728,85 @@ export function PreviewHost(props: PreviewHostProps) {
             </div>
           }
         >
-          <Show when={selection.error()}>
-            {(errMsg) => (
-              <div class="m-4 p-3 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-xs flex items-center gap-2">
-                <AlertTriangle class="w-4 h-4 shrink-0 text-[var(--danger-icon)]" />
-                <span>{errMsg()}</span>
-              </div>
-            )}
-          </Show>
+          <Show
+            when={externalEntry()}
+            fallback={
+              <>
+                <Show when={selection.error()}>
+                  {(errMsg) => (
+                    <div class="m-4 p-3 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-xs flex items-center gap-2">
+                      <AlertTriangle class="w-4 h-4 shrink-0 text-[var(--danger-icon)]" />
+                      <span>{errMsg()}</span>
+                    </div>
+                  )}
+                </Show>
 
-          <Show when={loadError()}>
-            {(errMsg) => (
-              <div class="m-4 p-3 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-xs flex items-center gap-2">
-                <AlertTriangle class="w-4 h-4 shrink-0 text-[var(--danger-icon)]" />
-                <span>{i18n.t('preview.loadError', { message: errMsg() })}</span>
-              </div>
-            )}
-          </Show>
+                <Show when={loadError()}>
+                  {(errMsg) => (
+                    <div class="m-4 p-3 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-xs flex items-center gap-2">
+                      <AlertTriangle class="w-4 h-4 shrink-0 text-[var(--danger-icon)]" />
+                      <span>{i18n.t('preview.loadError', { message: errMsg() })}</span>
+                    </div>
+                  )}
+                </Show>
 
-          <Show when={selection.loading() && !selection.fileMeta()}>
-            <div class="flex-1 flex items-center justify-center gap-2 text-xs text-[var(--text-secondary)]">
-              <Loader2 class="w-4 h-4 animate-spin text-[var(--accent)]" />
-              <span>{i18n.t('preview.inspecting')}</span>
-            </div>
-          </Show>
-
-          <Show when={selection.fileMeta()}>
-            {(meta) => (
-              <Show
-                when={matchedLoadedView()}
-                fallback={
+                <Show when={selection.loading() && !selection.fileMeta()}>
                   <div class="flex-1 flex items-center justify-center gap-2 text-xs text-[var(--text-secondary)]">
                     <Loader2 class="w-4 h-4 animate-spin text-[var(--accent)]" />
-                    <span>{i18n.t('preview.loadingEditor')}</span>
+                    <span>{i18n.t('preview.inspecting')}</span>
                   </div>
-                }
-              >
-                {(view) => (
-                  <ErrorBoundary
-                    fallback={(err) => (
-                      <div class="m-4 p-4 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-xs">
-                        {i18n.t('preview.crashed', {
-                          message: err instanceof Error ? err.message : String(err),
-                        })}
-                      </div>
-                    )}
-                  >
-                    <div class="flex-1 min-h-0 flex flex-col">
-                      <Dynamic
-                        component={view().component}
-                        scope={props.scope}
-                        file={meta()}
-                      />
-                    </div>
-                  </ErrorBoundary>
+                </Show>
+
+                <Show when={selection.fileMeta()}>
+                  {(meta) => (
+                    <Show
+                      when={matchedLoadedView()}
+                      fallback={
+                        <div class="flex-1 flex items-center justify-center gap-2 text-xs text-[var(--text-secondary)]">
+                          <Loader2 class="w-4 h-4 animate-spin text-[var(--accent)]" />
+                          <span>{i18n.t('preview.loadingEditor')}</span>
+                        </div>
+                      }
+                    >
+                      {(view) => (
+                        <ErrorBoundary
+                          fallback={(err) => (
+                            <div class="m-4 p-4 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-xs">
+                              {i18n.t('preview.crashed', {
+                                message: err instanceof Error ? err.message : String(err),
+                              })}
+                            </div>
+                          )}
+                        >
+                          <div class="flex-1 min-h-0 flex flex-col">
+                            <Dynamic
+                              component={view().component}
+                              scope={props.scope}
+                              file={meta()}
+                            />
+                          </div>
+                        </ErrorBoundary>
+                      )}
+                    </Show>
+                  )}
+                </Show>
+              </>
+            }
+          >
+            {(view) => (
+              <ErrorBoundary
+                fallback={(err) => (
+                  <div class="m-4 p-4 rounded-xl border border-[var(--danger-border)] bg-[var(--danger-bg)] text-[var(--danger-text)] text-xs">
+                    {i18n.t('preview.crashed', {
+                      message: err instanceof Error ? err.message : String(err),
+                    })}
+                  </div>
                 )}
-              </Show>
+              >
+                <div class="flex-1 min-h-0 flex flex-col">
+                  <ExternalFileView kernel={props.kernel} entry={view()} />
+                </div>
+              </ErrorBoundary>
             )}
           </Show>
         </Show>

@@ -5,6 +5,7 @@ import {
   isUntitledPath,
   untitledDisplayNameOf,
 } from './editor-buffers'
+import { ExternalFilesKey } from './external-files'
 import { getI18n, type TranslateFn } from './i18n'
 import { ProjectSelectionKey, WorkspaceBackendKey } from './services'
 
@@ -231,8 +232,10 @@ async function confirmAndCloseTabs(
     selection.closeAllTabs()
   }
 
+  const externals = scope.tryGet(ExternalFilesKey)
   for (const path of targetPaths) {
     buffers?.discardBuffer(path)
+    externals?.release(path)
   }
   return true
 }
@@ -353,6 +356,7 @@ export async function requestCloseTab(
 
   await selection.closeTab(relPath)
   buffers?.discardBuffer(relPath)
+  scope.tryGet(ExternalFilesKey)?.release(relPath)
   return true
 }
 

@@ -80,6 +80,17 @@
         }
       })()
     </script>
+    <script>
+      // With dragDropEnabled: false the webview delivers native HTML5 file
+      // drops. Swallow them until the workbench mounts its own handlers so a
+      // drop during boot (or a reload) cannot navigate away to file://.
+      document.addEventListener('dragover', function (e) {
+        e.preventDefault()
+      })
+      document.addEventListener('drop', function (e) {
+        e.preventDefault()
+      })
+    </script>
     <style>
       html,
       body {

@@ -18,6 +18,12 @@ import {
   isUntitledPath,
   untitledDisplayNameOf,
 } from './editor-buffers'
+import {
+  createExternalFileStore,
+  ExternalFilesKey,
+  isExternalPath,
+  type ExternalFileEntry,
+} from './external-files'
 import { createI18nState, I18nStateKey } from './i18n'
 import { createNavigationService, CodeNavigationKey } from './navigation'
 import { createPluginRegistry, PluginRegistryKey, type EmbeddedPluginSource } from './plugin-registry'
@@ -56,6 +62,11 @@ export interface ProjectSelectionService {
     },
   ): Promise<void>
   openUntitledTab(relPath: string, name: string): void
+  /**
+   * 打开（或激活）一个外部文件页签：文件来自拖入等渠道，不在项目内，
+   * 元信息取自条目本身而不做任何后端 stat。
+   */
+  openExternalTab(entry: ExternalFileEntry): void
   /**
    * 重排文件页签：把 fromIndex 的页签移动到 toIndex（splice 落位语义）。
    * 不改变当前选中文件；越界下标收敛到合法区间，无效变动为 no-op。
@@ -248,6 +259,53 @@ export function createProjectSelection(
     setLoading(false)
   }
 
+  // Metadata of dropped external files ("external:<n>" tabs), keyed by their
+  // virtual relPath. Unlike project files these are never re-statted: the
+  // entry captured at drop time stays the source of truth.
+  const externalMetas = new Map<string, FileMeta>()
+
+  function externalMetaOf(entry: ExternalFileEntry): FileMeta {
+    const dot = entry.name.lastIndexOf('.')
+    return {
+      projectId,
+      relPath: entry.relPath,
+      name: entry.name,
+      ext: dot > 0 ? entry.name.slice(dot + 1).toLowerCase() : '',
+      size: entry.size,
+      modifiedMs: entry.modifiedMs,
+      mime: entry.mime,
+      isBinary: entry.kind !== 'text',
+      encoding: entry.encoding,
+    }
+  }
+
+  function activateExternalTab(relPath: string, name: string, meta: FileMeta) {
+    setOpenTabs((prev) =>
+      prev.some((t) => t.relPath === relPath)
+        ? prev
+        : [...prev, { relPath, name, preferredPreviewerId: null }],
+    )
+    requestSeq += 1
+    setSelectedPath(relPath)
+    setPreferredPreviewerIdState(null)
+    setFileMeta(meta)
+    setError(null)
+    setLoading(false)
+  }
+
+  function openExternalTabImpl(entry: ExternalFileEntry) {
+    const meta = externalMetaOf(entry)
+    externalMetas.set(entry.relPath, meta)
+    activateExternalTab(entry.relPath, entry.name, meta)
+  }
+
+  /** Forget external metadata for tabs that have been closed. */
+  function forgetExternalPaths(paths: readonly string[]) {
+    for (const path of paths) {
+      if (isExternalPath(path)) externalMetas.delete(path)
+    }
+  }
+
   async function loadMeta(relPath: string, nextPreferred: string | null, allowMissing = false) {
     const seq = ++requestSeq
     setSelectedPath(relPath)
@@ -315,6 +373,14 @@ export function createProjectSelection(
         return
       }
 
+      // External files are described by their drop-time entry, not by the
+      // backend; activate directly (no-op when the entry was already released).
+      if (isExternalPath(relPath)) {
+        const meta = externalMetas.get(relPath)
+        if (meta) activateExternalTab(relPath, meta.name, meta)
+        return
+      }
+
       const tabs = openTabs()
       const existing = tabs.find((t) => t.relPath === relPath)
       const explicitPref = options?.preferredPreviewerId
@@ -354,6 +420,10 @@ export function createProjectSelection(
       openUntitledTabImpl(relPath, name)
     },
 
+    openExternalTab(entry: ExternalFileEntry) {
+      openExternalTabImpl(entry)
+    },
+
     moveTab(fromIndex: number, toIndex: number) {
       setOpenTabs((prev) => moveWithin(prev, fromIndex, toIndex) ?? prev)
     },
@@ -376,7 +446,8 @@ export function createProjectSelection(
 
     async refreshCurrentFile() {
       const current = selectedPath()
-      if (!current || isUntitledPath(current)) return
+      // Neither virtual namespace has a disk file to re-stat.
+      if (!current || isUntitledPath(current) || isExternalPath(current)) return
       await loadMeta(current, preferredPreviewerId())
     },
 
@@ -387,27 +458,37 @@ export function createProjectSelection(
 
       const nextTabs = currentTabs.filter((t) => t.relPath !== relPath)
       setOpenTabs(nextTabs)
+      forgetExternalPaths([relPath])
 
       if (selectedPath() !== relPath) return
 
       const fallback = nextTabs[idx] ?? nextTabs[idx - 1]
       if (fallback) {
-        await loadMeta(fallback.relPath, fallback.preferredPreviewerId)
+        await this.selectFile(fallback.relPath, {
+          preferredPreviewerId: fallback.preferredPreviewerId,
+        })
       } else {
         clearSelectionState()
       }
     },
 
     async closeOtherTabs(relPath: string) {
-      const target = openTabs().find((t) => t.relPath === relPath)
+      const currentTabs = openTabs()
+      const target = currentTabs.find((t) => t.relPath === relPath)
       if (!target) return
       setOpenTabs([target])
+      forgetExternalPaths(
+        currentTabs.filter((t) => t.relPath !== relPath).map((t) => t.relPath),
+      )
       if (selectedPath() !== target.relPath) {
-        await loadMeta(target.relPath, target.preferredPreviewerId)
+        await this.selectFile(target.relPath, {
+          preferredPreviewerId: target.preferredPreviewerId,
+        })
       }
     },
 
     closeAllTabs() {
+      forgetExternalPaths(openTabs().map((t) => t.relPath))
       setOpenTabs([])
       clearSelectionState()
     },
@@ -421,7 +502,11 @@ export function createProjectSelection(
       const nextIdx = (baseIdx + delta + tabs.length) % tabs.length
       const target = tabs[nextIdx]
       if (target) {
-        await loadMeta(target.relPath, target.preferredPreviewerId)
+        // selectFile (not loadMeta) so an adjacent external tab activates
+        // from its cached meta instead of hitting the backend.
+        await this.selectFile(target.relPath, {
+          preferredPreviewerId: target.preferredPreviewerId,
+        })
       }
     },
 
@@ -474,7 +559,9 @@ export function createProjectSelection(
 
       const fallback = nextTabs[Math.min(Math.max(activeIdx, 0), nextTabs.length - 1)]
       if (fallback) {
-        await loadMeta(fallback.relPath, fallback.preferredPreviewerId)
+        await this.selectFile(fallback.relPath, {
+          preferredPreviewerId: fallback.preferredPreviewerId,
+        })
       } else {
         clearSelectionState()
       }
@@ -773,6 +860,7 @@ export function createKernelHostFromBackend(backend: WorkspaceBackend): KernelPr
             scope.provide(ProjectFsEventsKey, fsEvents)
             scope.provide(ProjectSelectionKey, selection)
             scope.provide(EditorBufferKey, buffers)
+            scope.provide(ExternalFilesKey, createExternalFileStore())
 
             // Symbol index + navigation: dirty editor buffers override disk
             // reads so positions stay in sync with what the user sees.

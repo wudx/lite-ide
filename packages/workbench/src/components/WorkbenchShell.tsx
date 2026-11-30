@@ -1,7 +1,8 @@
 import { DisposableStore, toDisposable, type AppKernel } from '@lite-ide/kernel'
 import { isTauriEnvironment } from '@lite-ide/protocol'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { For, onCleanup, onMount, Show } from 'solid-js'
+import FileUp from 'lucide-solid/icons/file-up'
+import { createSignal, For, onCleanup, onMount, Show } from 'solid-js'
 import {
   requestCloseProject,
   requestCloseTab,
@@ -9,6 +10,7 @@ import {
   requestSaveFile,
 } from '../close-guards'
 import { EditorBufferKey } from '../editor-buffers'
+import { ExternalFilesKey, type ExternalFileEntry } from '../external-files'
 import { getI18n } from '../i18n'
 import { SettingsDialogKey } from '../dialogs'
 import { CodeNavigationKey } from '../navigation'
@@ -33,9 +35,92 @@ export interface WorkbenchShellProps {
 
 export function WorkbenchShell(props: WorkbenchShellProps) {
   const disposables = new DisposableStore()
+  const i18n = getI18n(props.kernel)
+  const [dropActive, setDropActive] = createSignal(false)
+  let dragDepth = 0
 
   onMount(() => {
     const layout = props.kernel.get(LayoutStateKey)
+
+    /**
+     * Opens files dropped from the OS as read-only external tabs in the
+     * active project. Unreadable sources are skipped (with a console note)
+     * instead of failing the whole drop.
+     */
+    const openDroppedFiles = async (files: File[]) => {
+      const projects = props.kernel.projects()
+      if (projects.length === 0) return
+      const activeId = props.kernel.activeProjectId()
+      const scope = projects.find((p) => p.id === activeId) ?? projects[0]
+      const externals = scope.tryGet(ExternalFilesKey)
+      const selection = scope.tryGet(ProjectSelectionKey)
+      if (!externals || !selection) return
+      for (const file of files) {
+        try {
+          const entry: ExternalFileEntry = await externals.open(file)
+          selection.openExternalTab(entry)
+        } catch (err) {
+          console.warn('[lite-ide] skipped dropped file:', file.name, err)
+        }
+      }
+    }
+
+    const dragHasFiles = (e: DragEvent): boolean => {
+      const types = e.dataTransfer?.types
+      return !!types && Array.from(types).includes('Files')
+    }
+
+    const handleDragEnter = (e: DragEvent) => {
+      if (!dragHasFiles(e)) return
+      e.preventDefault()
+      dragDepth += 1
+      if (props.kernel.projects().length > 0) {
+        setDropActive(true)
+      }
+    }
+
+    const handleDragOver = (e: DragEvent) => {
+      // preventDefault is what marks the webview as a valid drop target:
+      // without it the drop event never fires and the webview may instead
+      // navigate to the dropped file.
+      if (!dragHasFiles(e)) return
+      e.preventDefault()
+    }
+
+    const handleDragLeave = (e: DragEvent) => {
+      // Not gated on Files: some engines fire dragleave with empty
+      // dataTransfer, which would otherwise leave the depth counter stuck.
+      dragDepth = Math.max(0, dragDepth - 1)
+      if (dragDepth === 0) setDropActive(false)
+    }
+
+    const handleDrop = (e: DragEvent) => {
+      if (!dragHasFiles(e)) return
+      e.preventDefault()
+      dragDepth = 0
+      setDropActive(false)
+      const files: File[] = []
+      for (const item of Array.from(e.dataTransfer?.items ?? [])) {
+        if (item.kind !== 'file') continue
+        // Directories surface as zero-byte File objects; skip them.
+        if (item.webkitGetAsEntry?.()?.isDirectory) continue
+        const file = item.getAsFile()
+        if (file) files.push(file)
+      }
+      if (files.length === 0) return
+      void openDroppedFiles(files)
+    }
+
+    window.addEventListener('dragenter', handleDragEnter)
+    window.addEventListener('dragover', handleDragOver)
+    window.addEventListener('dragleave', handleDragLeave)
+    window.addEventListener('drop', handleDrop)
+    onCleanup(() => {
+      window.removeEventListener('dragenter', handleDragEnter)
+      window.removeEventListener('dragover', handleDragOver)
+      window.removeEventListener('dragleave', handleDragLeave)
+      window.removeEventListener('drop', handleDrop)
+    })
 
     disposables.add(
       props.kernel.contribute('command', {
@@ -448,6 +533,23 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
       <SettingsDialog kernel={props.kernel} />
       <QuickOpenDialog kernel={props.kernel} />
       <NavigationPanel kernel={props.kernel} />
+
+      {/* Full-window drop overlay shown while external files hover over the app */}
+      <Show when={dropActive()}>
+        <div class="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-[var(--bg-backdrop)] animate-backdrop-in">
+          <div class="px-10 py-8 rounded-2xl border-2 border-dashed border-[var(--accent-border)] bg-[var(--bg-editor)] shadow-[var(--shadow-panel)] flex flex-col items-center gap-2.5 pointer-events-none">
+            <div class="w-12 h-12 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-panel)] flex items-center justify-center">
+              <FileUp class="w-5 h-5 text-[var(--accent)]" />
+            </div>
+            <p class="text-[13px] font-medium text-[var(--text-primary)] leading-normal">
+              {i18n.t('external.dropTitle')}
+            </p>
+            <p class="text-xs text-[var(--text-secondary)] leading-normal">
+              {i18n.t('external.dropSubtitle')}
+            </p>
+          </div>
+        </div>
+      </Show>
     </div>
   )
 }

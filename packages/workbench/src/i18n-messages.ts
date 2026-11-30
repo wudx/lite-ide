@@ -72,6 +72,17 @@ export const WORKBENCH_ZH_CN: Record<string, string> = {
   'preview.tabMenu.closeOthers': '关闭其他',
   'preview.tabMenu.closeAll': '全部关闭',
 
+  // ExternalFileView（拖入的外部文件）
+  'external.dropTitle': '释放以打开文件',
+  'external.dropSubtitle': '拖入的外部文件将以只读页签打开',
+  'external.badge': '外部文件',
+  'external.badgeTitle': '从系统拖入的文件，只读展示',
+  'external.lines': '{count} 行',
+  'external.truncated': '文件较大，仅加载前 {size}',
+  'external.truncatedBadge': '已截断',
+  'external.binary.title': '二进制文件',
+  'external.binary.hint': '此文件类型暂不支持内容预览，仅展示元信息。',
+
   // Common actions
   'common.cancel': '取消',
   'common.close': '关闭',
@@ -312,6 +323,17 @@ export const WORKBENCH_EN_US: Record<string, string> = {
   'preview.tabMenu.close': 'Close',
   'preview.tabMenu.closeOthers': 'Close Others',
   'preview.tabMenu.closeAll': 'Close All',
+
+  // ExternalFileView (dropped external files)
+  'external.dropTitle': 'Drop to open',
+  'external.dropSubtitle': 'Dropped files open as read-only tabs',
+  'external.badge': 'External file',
+  'external.badgeTitle': 'Dropped from the system; shown read-only',
+  'external.lines': '{count} lines',
+  'external.truncated': 'Large file: showing the first {size}',
+  'external.truncatedBadge': 'truncated',
+  'external.binary.title': 'Binary file',
+  'external.binary.hint': 'Content preview is not available for this file type; metadata only.',
 
   // Common actions
   'common.cancel': 'Cancel',
