@@ -1,4 +1,4 @@
-import { createAppKernel, type KernelProjectHost } from '@lite-ide/kernel'
+import { createAppKernel, type KernelProjectHost, type ProjectScope } from '@lite-ide/kernel'
 import type { DirEntry, FileMeta, FsDelta, TextPayload, WorkspaceBackend, WriteTextResult } from '@lite-ide/protocol'
 import { createRoot } from 'solid-js'
 import { describe, expect, it } from 'vitest'
@@ -13,7 +13,12 @@ import {
   saveUntitledAs,
 } from '../src/close-guards'
 import { ConfirmDialogKey, createConfirmDialogService } from '../src/dialogs'
-import { createEditorBufferService, EditorBufferKey } from '../src/editor-buffers'
+import {
+  createEditorBufferService,
+  DEFAULT_BUFFER_MAX_BYTES,
+  EditorBufferKey,
+} from '../src/editor-buffers'
+import { canEditExternal, createExternalFileStore, ExternalFilesKey } from '../src/external-files'
 import { createProjectSelection, createWorkbenchKernel, ProjectSelectionKey } from '../src/services'
 
 interface TestFileRecord {
@@ -21,6 +26,16 @@ interface TestFileRecord {
   modifiedMs: number
   encoding?: string
   truncated?: boolean
+}
+
+/** Mirrors the workbench drop handler: seed editable text, then open the tab. */
+async function dropText(scope: ProjectScope, content: string, name: string) {
+  const entry = await scope
+    .get(ExternalFilesKey)
+    .open(new File([content], name, { type: 'text/plain' }))
+  if (canEditExternal(entry)) scope.get(EditorBufferKey).seedExternal(entry)
+  scope.get(ProjectSelectionKey).openExternalTab(entry)
+  return entry
 }
 
 function createControllableBackend(initialFiles: Record<string, TestFileRecord>) {
@@ -375,6 +390,94 @@ describe('EditorBufferService', () => {
       dispose()
     }
   })
+
+  it('seeds dropped text as a clean editable buffer that never reaches the backend', async () => {
+    const env = createControllableBackend({ 'README.md': { content: '# Hi', modifiedMs: 100 } })
+    let backendReads = 0
+    let backendStats = 0
+    let backendCreates = 0
+    const backend: WorkspaceBackend = {
+      ...env.backend,
+      async readText(...args) {
+        backendReads += 1
+        return env.backend.readText(...args)
+      },
+      async statPreview(...args) {
+        backendStats += 1
+        return env.backend.statPreview(...args)
+      },
+      async createFile(...args) {
+        backendCreates += 1
+        return env.backend.createFile(...args)
+      },
+      async writeText(projectId, relPath, content, encoding) {
+        // Guards under test refuse virtual paths before reaching the backend;
+        // this can only fire on a regression.
+        if (relPath.startsWith('external:')) throw new Error('virtual path was written')
+        return env.backend.writeText(projectId, relPath, content, encoding)
+      },
+    }
+
+    const { buffers, dispose } = createRoot((d) => ({
+      buffers: createEditorBufferService('p1', backend),
+      dispose: d,
+    }))
+
+    try {
+      const store = createExternalFileStore()
+      const seeded = buffers.seedExternal(await store.open(new File(['dropped body'], 'notes.md')))
+      expect(seeded.relPath).toBe('external:1')
+      expect(seeded.content).toBe('dropped body')
+      expect(seeded.dirty).toBe(false)
+      expect(seeded.untitled).toBe(false)
+      expect(seeded.readOnly).toBe(false)
+
+      // Dirty only while the text differs from the dropped snapshot.
+      buffers.updateContent('external:1', 'dropped body!', 1)
+      expect(buffers.isDirty('external:1')).toBe(true)
+      buffers.updateContent('external:1', 'dropped body', 1)
+      expect(buffers.isDirty('external:1')).toBe(false)
+
+      // No write path touches the backend for a virtual path; replace-all
+      // with save falls back to an in-memory edit that stays dirty.
+      buffers.updateContent('external:1', 'changed', 1)
+      expect(await buffers.saveBuffer('external:1')).toBe(false)
+      expect(await buffers.applyContent('external:1', 'replaced', 1, { save: true })).toBe(true)
+      expect(buffers.getBuffer('external:1')?.content).toBe('replaced')
+      expect(await buffers.saveAllDirty()).toBe(true)
+      expect(env.files.get('README.md')?.content).toBe('# Hi')
+
+      // Reads are refused at the single backend funnel; deltas (overflow and
+      // targeted) and conflict overwrite skip the buffer instead of touching
+      // the backend with its virtual path.
+      await expect(
+        buffers.ensureLoaded('external:1', DEFAULT_BUFFER_MAX_BYTES * 2),
+      ).rejects.toThrow('no disk backing')
+      await expect(buffers.reloadBuffer('external:1')).rejects.toThrow('no disk backing')
+      await buffers.handleFsDelta({ projectId: 'p1', affectedDirs: [], affectedPaths: [], overflow: true })
+      await buffers.handleFsDelta({ projectId: 'p1', affectedDirs: [''], affectedPaths: ['external:1'], overflow: false })
+      expect(await buffers.overwriteConflict('external:1')).toBe(false)
+      expect(buffers.getBuffer('external:1')?.conflict).toBe('none')
+      expect(buffers.getBuffer('external:1')?.content).toBe('replaced')
+      expect(backendReads).toBe(0)
+      expect(backendStats).toBe(0)
+      expect(backendCreates).toBe(0)
+
+      // Only fully decoded text can be seeded.
+      const binary = await store.open(new File([new Uint8Array([0, 1])], 'a.bin'))
+      expect(binary.kind).toBe('binary')
+      expect(() => buffers.seedExternal(binary)).toThrow('not editable text')
+
+      // Saving under a project path turns it into a regular file-backed buffer.
+      await env.backend.createFile('p1', 'notes.md')
+      buffers.renamePaths('external:1', 'notes.md', false)
+      expect(await buffers.saveBuffer('notes.md')).toBe(true)
+      expect(env.files.get('notes.md')?.content).toBe('replaced')
+      expect(buffers.hasBuffer('external:1')).toBe(false)
+    } finally {
+      dispose()
+    }
+  })
 })
 
 describe('ProjectSelectionService tabs & close-guards', () => {
@@ -502,7 +605,7 @@ describe('ProjectSelectionService tabs & close-guards', () => {
 
     // Editing keeps it dirty; Ctrl+S opens the save-as popover, not a disk write.
     buffers.updateContent('untitled:1', 'hello world', 1)
-    expect(await requestSaveFile(kernel, scope, 'untitled:1')).toBe(false)
+    expect(await requestSaveFile(kernel, scope, 'untitled:1')).toBeNull()
     expect(selection.pendingSaveAs()).toBe('untitled:1')
     expect(env.files.size).toBe(0)
     selection.cancelSaveAs()
@@ -605,8 +708,9 @@ describe('ProjectSelectionService tabs & close-guards', () => {
     selection.openUntitledTab(untitled.relPath, 'Untitled-1')
     buffers.updateContent('untitled:1', 'dialog save body', 1)
 
-    // Ctrl+S / Save routes through the dialog and completes the save.
-    expect(await requestSaveFile(kernel, scope, 'untitled:1')).toBe(true)
+    // Ctrl+S / Save routes through the dialog, completes the save and reports
+    // the path the buffer landed on.
+    expect(await requestSaveFile(kernel, scope, 'untitled:1')).toBe('reports/summary.md')
     expect(pickedSuggestedName).toBe('Untitled-1')
     expect(env.files.get('reports/summary.md')?.content).toBe('dialog save body')
     expect(buffers.hasBuffer('untitled:1')).toBe(false)
@@ -628,7 +732,7 @@ describe('ProjectSelectionService tabs & close-guards', () => {
     selection2.openUntitledTab(untitled2.relPath, 'Untitled-1')
     buffers2.updateContent('untitled:1', 'unsaved', 1)
 
-    expect(await requestSaveFile(kernel2, scope2, 'untitled:1')).toBe(false)
+    expect(await requestSaveFile(kernel2, scope2, 'untitled:1')).toBeNull()
     expect(selection2.pendingSaveAs()).toBeNull()
     expect(buffers2.getBuffer('untitled:1')?.untitled).toBe(true)
     expect(buffers2.isDirty('untitled:1')).toBe(true)
@@ -636,6 +740,316 @@ describe('ProjectSelectionService tabs & close-guards', () => {
 
     kernel.dispose()
     kernel2.dispose()
+  })
+
+  it('routes dropped-file edits through save-as and turns the tab into a project file', async () => {
+    const env = createControllableBackend({})
+    const kernel = createWorkbenchKernel(env.backend)
+    const dialogs = kernel.get(ConfirmDialogKey)
+    const scope = await kernel.openProject('/test-drop')
+    const selection = scope.get(ProjectSelectionKey)
+    const buffers = scope.get(EditorBufferKey)
+    const externals = scope.get(ExternalFilesKey)
+
+    // An untouched drop is clean: closing it prompts nothing and frees the snapshot.
+    const untouched = await dropText(scope, 'dropped body\n', 'hello.md')
+    expect(buffers.getBuffer(untouched.relPath)?.dirty).toBe(false)
+    expect(await requestCloseTab(kernel, scope, untouched.relPath)).toBe(true)
+    expect(dialogs.current()).toBeNull()
+    expect(buffers.hasBuffer(untouched.relPath)).toBe(false)
+    expect(externals.getEntry(untouched.relPath)).toBeUndefined()
+
+    // Ctrl+S on an edited drop opens the save-as popover instead of writing.
+    const entry = await dropText(scope, 'dropped body\n', 'hello.md')
+    buffers.updateContent(entry.relPath, 'dropped body\nedited', 2)
+    expect(await requestSaveFile(kernel, scope, entry.relPath)).toBeNull()
+    expect(selection.pendingSaveAs()).toBe(entry.relPath)
+    expect(env.files.size).toBe(0)
+
+    // Saving under a project path converts buffer and tab; the snapshot is spent.
+    const result = await saveUntitledAs(kernel, scope, entry.relPath, 'notes/hello.md')
+    expect(result).toEqual({ ok: true, error: null })
+    expect(env.files.get('notes/hello.md')?.content).toBe('dropped body\nedited')
+    expect(selection.selectedPath()).toBe('notes/hello.md')
+    expect(selection.openTabs().map((t) => t.relPath)).toEqual(['notes/hello.md'])
+    expect(buffers.isDirty('notes/hello.md')).toBe(false)
+    expect(buffers.hasBuffer(entry.relPath)).toBe(false)
+    expect(externals.getEntry(entry.relPath)).toBeUndefined()
+    // A stale reference to the old virtual key must not resurrect a ghost tab.
+    await selection.selectFile(entry.relPath)
+    expect(selection.openTabs().map((t) => t.relPath)).toEqual(['notes/hello.md'])
+    expect(selection.selectedPath()).toBe('notes/hello.md')
+    // The popover (PreviewHost) closes its own pending state after a
+    // successful save; mirror that here since the call bypassed the UI.
+    selection.cancelSaveAs()
+
+    // From here on it is an ordinary project file: Ctrl+S writes straight to disk.
+    buffers.updateContent('notes/hello.md', 'saved again', 1)
+    expect(await requestSaveFile(kernel, scope, 'notes/hello.md')).toBe('notes/hello.md')
+    expect(env.files.get('notes/hello.md')?.content).toBe('saved again')
+    expect(selection.pendingSaveAs()).toBeNull()
+
+    kernel.dispose()
+  })
+
+  it('offers the dropped file name to the native save dialog', async () => {
+    const env = createControllableBackend({})
+    let suggestedName = ''
+    const kernel = createWorkbenchKernel({
+      ...env.backend,
+      pickSavePath: async (_projectId, name) => {
+        suggestedName = name
+        return 'hello.md'
+      },
+    })
+    const scope = await kernel.openProject('/test-drop-dialog')
+    const entry = await dropText(scope, 'dialog body', 'hello.md')
+    scope.get(EditorBufferKey).updateContent(entry.relPath, 'dialog body edited', 1)
+
+    expect(await requestSaveFile(kernel, scope, entry.relPath)).toBe('hello.md')
+    expect(suggestedName).toBe('hello.md')
+    expect(env.files.get('hello.md')?.content).toBe('dialog body edited')
+    expect(scope.get(ProjectSelectionKey).selectedPath()).toBe('hello.md')
+    kernel.dispose()
+
+    // Cancelling the dialog keeps the dropped buffer dirty with its snapshot.
+    const cancelKernel = createWorkbenchKernel({ ...env.backend, pickSavePath: async () => null })
+    const cancelScope = await cancelKernel.openProject('/test-drop-cancel')
+    const cancelEntry = await dropText(cancelScope, 'unsaved', 'hello.md')
+    const cancelBuffers = cancelScope.get(EditorBufferKey)
+    cancelBuffers.updateContent(cancelEntry.relPath, 'unsaved edit', 1)
+
+    expect(await requestSaveFile(cancelKernel, cancelScope, cancelEntry.relPath)).toBeNull()
+    expect(cancelScope.get(ProjectSelectionKey).pendingSaveAs()).toBeNull()
+    expect(cancelScope.get(ProjectSelectionKey).selectedPath()).toBe(cancelEntry.relPath)
+    expect(cancelBuffers.isDirty(cancelEntry.relPath)).toBe(true)
+    expect(cancelScope.get(ExternalFilesKey).getEntry(cancelEntry.relPath)).toBeDefined()
+    expect(env.files.size).toBe(1)
+    cancelKernel.dispose()
+  })
+
+  it('writes an untouched dropped file before a watcher delta can reload it', async () => {
+    const env = createControllableBackend({})
+    let emit: ((delta: FsDelta) => void) | null = null
+    const announced = new Set<string>()
+    const chatty: WorkspaceBackend = {
+      ...env.backend,
+      async openProject(path, onFsEvent) {
+        emit = onFsEvent ?? null
+        return env.backend.openProject(path, onFsEvent)
+      },
+      // A watcher delta for a file lands the first time anything stats it.
+      async statPreview(projectId, relPath) {
+        if (!announced.has(relPath)) {
+          announced.add(relPath)
+          emit?.({ projectId, affectedDirs: [''], affectedPaths: [relPath], overflow: false })
+        }
+        return env.backend.statPreview(projectId, relPath)
+      },
+    }
+    const kernel = createWorkbenchKernel(chatty)
+    const scope = await kernel.openProject('/test-drop-race')
+    const buffers = scope.get(EditorBufferKey)
+    // Untouched drop: its buffer is clean, so a reload from the empty file
+    // createFile just made would not even be flagged as a conflict.
+    const entry = await dropText(scope, 'precious body', 'hello.md')
+
+    const result = await saveUntitledAs(kernel, scope, entry.relPath, 'notes.md')
+    expect(result).toEqual({ ok: true, error: null })
+    expect(env.files.get('notes.md')?.content).toBe('precious body')
+    expect(buffers.getBuffer('notes.md')?.content).toBe('precious body')
+    kernel.dispose()
+  })
+
+  it('rolls back to the dropped tab when the save-as write fails', async () => {
+    const env = createControllableBackend({})
+    let diskBroken = true
+    const kernel = createWorkbenchKernel({
+      ...env.backend,
+      async writeText(...args) {
+        if (diskBroken) throw new Error('disk full')
+        return env.backend.writeText(...args)
+      },
+    })
+    const scope = await kernel.openProject('/test-drop-rollback')
+    const selection = scope.get(ProjectSelectionKey)
+    const buffers = scope.get(EditorBufferKey)
+    const externals = scope.get(ExternalFilesKey)
+    const entry = await dropText(scope, 'keep me', 'hello.md')
+    buffers.updateContent(entry.relPath, 'keep me, edited', 1)
+
+    const failed = await saveUntitledAs(kernel, scope, entry.relPath, 'hello.md')
+    expect(failed.ok).toBe(false)
+    expect(failed.error).toContain('disk full')
+    expect(buffers.getBuffer(entry.relPath)?.content).toBe('keep me, edited')
+    expect(buffers.isDirty(entry.relPath)).toBe(true)
+    // The failed write is no longer pending on the buffer: its editor banner
+    // would otherwise offer a "retry" that can only fail again.
+    expect(buffers.getBuffer(entry.relPath)?.saveError).toBeNull()
+    // The tab is the dropped file again (not a half-renamed "external:1" one)
+    // and nothing was statted for the virtual path.
+    expect(selection.selectedPath()).toBe(entry.relPath)
+    expect(selection.openTabs().map((t) => t.name)).toEqual(['hello.md'])
+    expect(selection.fileMeta()?.name).toBe('hello.md')
+    expect(selection.error()).toBeNull()
+    expect(externals.getEntry(entry.relPath)).toBeDefined()
+    // The empty file createFile made is removed, so the same name can be retried.
+    expect(env.files.has('hello.md')).toBe(false)
+
+    diskBroken = false
+    expect(await saveUntitledAs(kernel, scope, entry.relPath, 'hello.md')).toEqual({
+      ok: true,
+      error: null,
+    })
+    expect(env.files.get('hello.md')?.content).toBe('keep me, edited')
+    expect(selection.selectedPath()).toBe('hello.md')
+
+    // A background tab is untouched by a failed save: its name, the active
+    // selection and its (cleared) save state all stay as they were.
+    const first = await dropText(scope, 'A', 'a.md')
+    const background = await dropText(scope, 'B', 'b.md')
+    buffers.updateContent(background.relPath, 'B edited', 1)
+    await selection.selectFile(first.relPath)
+    diskBroken = true
+    expect((await saveUntitledAs(kernel, scope, background.relPath, 'b.md')).ok).toBe(false)
+    expect(selection.openTabs().map((t) => t.name)).toEqual(['hello.md', 'a.md', 'b.md'])
+    expect(selection.selectedPath()).toBe(first.relPath)
+    expect(buffers.getBuffer(background.relPath)?.content).toBe('B edited')
+    expect(buffers.getBuffer(background.relPath)?.saveError).toBeNull()
+    kernel.dispose()
+  })
+
+  it('refuses to save onto the path of a tab whose file was deleted', async () => {
+    const env = createControllableBackend({
+      'notes.md': { content: 'old body', modifiedMs: 100 },
+    })
+    const kernel = createWorkbenchKernel(env.backend)
+    const scope = await kernel.openProject('/test-drop-occupied')
+    const selection = scope.get(ProjectSelectionKey)
+    const buffers = scope.get(EditorBufferKey)
+
+    // Open notes.md, then delete it on disk: its tab and buffer linger on.
+    await selection.selectFile('notes.md')
+    await buffers.ensureLoaded('notes.md')
+    env.externalDelete('notes.md')
+
+    // createFile would succeed there (the file is gone), and writing would
+    // displace that tab's buffer; the save must back off instead.
+    const entry = await dropText(scope, 'dropped edits', 'hello.md')
+    buffers.updateContent(entry.relPath, 'dropped edits, changed', 1)
+    const result = await saveUntitledAs(kernel, scope, entry.relPath, 'notes.md')
+    expect(result.ok).toBe(false)
+    expect(result.error).toContain('open tab')
+    expect(env.files.has('notes.md')).toBe(false)
+    expect(buffers.getBuffer('notes.md')?.content).toBe('old body')
+    expect(buffers.getBuffer(entry.relPath)?.content).toBe('dropped edits, changed')
+    expect(selection.openTabs().map((t) => t.relPath)).toEqual(['notes.md', entry.relPath])
+
+    // Once that tab is gone the same save-as goes through.
+    await requestCloseTab(kernel, scope, 'notes.md')
+    expect(await saveUntitledAs(kernel, scope, entry.relPath, 'notes.md')).toEqual({
+      ok: true,
+      error: null,
+    })
+    expect(env.files.get('notes.md')?.content).toBe('dropped edits, changed')
+    kernel.dispose()
+  })
+
+  it('closes the tab under its new name when a virtual buffer is saved on close', async () => {
+    const env = createControllableBackend({})
+    // Desktop-like: each native dialog resolves, in order, to a fresh path.
+    const picks = ['saved/hello.md', 'saved/again.md', 'fresh.txt']
+    const kernel = createWorkbenchKernel({
+      ...env.backend,
+      pickSavePath: async () => picks.shift() ?? null,
+    })
+    const dialogs = kernel.get(ConfirmDialogKey)
+    const scope = await kernel.openProject('/test-close-after-dialog-save')
+    const selection = scope.get(ProjectSelectionKey)
+    const buffers = scope.get(EditorBufferKey)
+    const externals = scope.get(ExternalFilesKey)
+
+    // Single tab close: "Save" moves the buffer to the chosen project path,
+    // and that tab (not the stale virtual key) is what gets closed.
+    const dropped = await dropText(scope, 'body', 'hello.md')
+    buffers.updateContent(dropped.relPath, 'body edited', 1)
+    const closePromise = requestCloseTab(kernel, scope, dropped.relPath)
+    dialogs.dismiss('save')
+    expect(await closePromise).toBe(true)
+    expect(env.files.get('saved/hello.md')?.content).toBe('body edited')
+    expect(selection.openTabs()).toEqual([])
+    expect(buffers.buffers().size).toBe(0)
+    expect(externals.getEntry(dropped.relPath)).toBeUndefined()
+
+    // Bulk close does the same for every dirty virtual buffer, untitled included.
+    const again = await dropText(scope, 'more', 'hello.md')
+    buffers.updateContent(again.relPath, 'more edited', 1)
+    const untitled = buffers.createUntitled()
+    selection.openUntitledTab(untitled.relPath, 'Untitled-1')
+    buffers.updateContent(untitled.relPath, 'fresh file', 1)
+    const allPromise = requestCloseAllTabs(kernel, scope)
+    dialogs.dismiss('save')
+    expect(await allPromise).toBe(true)
+    expect(env.files.get('saved/again.md')?.content).toBe('more edited')
+    expect(env.files.get('fresh.txt')?.content).toBe('fresh file')
+    // The first scenario's file was not touched by the second save.
+    expect(env.files.get('saved/hello.md')?.content).toBe('body edited')
+    expect(selection.openTabs()).toEqual([])
+    expect(buffers.buffers().size).toBe(0)
+
+    kernel.dispose()
+  })
+
+  it('keeps close flows honest for dirty dropped files', async () => {
+    const env = createControllableBackend({})
+    const kernel = createWorkbenchKernel(env.backend)
+    const dialogs = kernel.get(ConfirmDialogKey)
+    const scope = await kernel.openProject('/test-drop-close')
+    const selection = scope.get(ProjectSelectionKey)
+    const buffers = scope.get(EditorBufferKey)
+    const externals = scope.get(ExternalFilesKey)
+    const entry = await dropText(scope, 'body', 'hello.md')
+    buffers.updateContent(entry.relPath, 'body edited', 1)
+
+    // Tab close with "Save" opens save-as; cancelling it aborts the close.
+    const closePromise = requestCloseTab(kernel, scope, entry.relPath)
+    expect(dialogs.current()?.request.title).toBe('Unsaved Changes')
+    // The dialog names the dropped file, never its "external:<n>" key.
+    expect(dialogs.current()?.request.message).toBe(
+      'Do you want to save the changes you made to "hello.md"?',
+    )
+    expect(dialogs.current()?.request.details).toEqual(['hello.md'])
+    dialogs.dismiss('save')
+    expect(await closePromise).toBe(false)
+    expect(selection.pendingSaveAs()).toBe(entry.relPath)
+    expect(selection.openTabs().map((t) => t.relPath)).toEqual([entry.relPath])
+    expect(externals.getEntry(entry.relPath)).toBeDefined()
+    selection.cancelSaveAs()
+
+    // "Don't Save" closes the tab and releases the snapshot.
+    const discardPromise = requestCloseTab(kernel, scope, entry.relPath)
+    dialogs.dismiss('discard')
+    expect(await discardPromise).toBe(true)
+    expect(selection.openTabs()).toEqual([])
+    expect(buffers.hasBuffer(entry.relPath)).toBe(false)
+    expect(externals.getEntry(entry.relPath)).toBeUndefined()
+
+    // Project close with a dirty dropped file also routes "Save" through save-as.
+    const second = await dropText(scope, 'body', 'hello.md')
+    buffers.updateContent(second.relPath, 'body edited', 1)
+    const projectPromise = requestCloseProject(kernel, scope)
+    dialogs.dismiss('save')
+    expect(await projectPromise).toBe(false)
+    expect(selection.pendingSaveAs()).toBe(second.relPath)
+    expect(kernel.projects().length).toBe(1)
+    expect(env.files.size).toBe(0)
+    selection.cancelSaveAs()
+
+    const discardProject = requestCloseProject(kernel, scope)
+    dialogs.dismiss('discard')
+    expect(await discardProject).toBe(true)
+    expect(kernel.projects().length).toBe(0)
+    kernel.dispose()
   })
 
   it('suppresses FsDelta false deleted conflict during open-file rename', async () => {

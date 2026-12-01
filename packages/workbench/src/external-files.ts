@@ -38,6 +38,14 @@ export interface ExternalFileEntry {
   lineCount: number
 }
 
+/**
+ * A dropped file can be edited when its whole text was decoded: media and
+ * binary kinds have no text, and truncated text is only a partial copy.
+ */
+export function canEditExternal(entry: ExternalFileEntry | undefined): boolean {
+  return !!entry && entry.kind === 'text' && !entry.truncated
+}
+
 export interface ExternalFileStore {
   readonly entries: Accessor<ReadonlyMap<string, ExternalFileEntry>>
   getEntry(relPath: string): ExternalFileEntry | undefined
@@ -106,21 +114,27 @@ async function probeText(blob: Blob): Promise<TextProbe> {
     return NOT_TEXT
   }
 
+  // The reported encoding is what the backend writes back on save, so a
+  // UTF-8 BOM is reported as "utf-8-bom" to survive a save round trip.
   let encoding = 'utf-8'
   let start = 0
+  let utf16 = false
   if (bytes[0] === 0xff && bytes[1] === 0xfe) {
     encoding = 'utf-16le'
+    utf16 = true
     start = 2
   } else if (bytes[0] === 0xfe && bytes[1] === 0xff) {
     encoding = 'utf-16be'
+    utf16 = true
     start = 2
   } else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    encoding = 'utf-8-bom'
     start = 3
   }
 
   // NUL bytes mark binary for UTF-8, but are legitimate in UTF-16 text
   // ("a\0b\0..."), so that case is checked on the decoded string instead.
-  if (encoding === 'utf-8') {
+  if (!utf16) {
     let nullBytes = 0
     for (let i = start; i < bytes.length; i++) {
       if (bytes[i] === 0) nullBytes += 1
@@ -128,8 +142,9 @@ async function probeText(blob: Blob): Promise<TextProbe> {
     if (nullBytes > 0) return NOT_TEXT
   }
 
-  const decoded = new TextDecoder(encoding).decode(bytes.subarray(start))
-  if (encoding !== 'utf-8' && decoded.includes('\u0000')) return NOT_TEXT
+  // "utf-8-bom" is not a TextDecoder label; its BOM is already stripped above.
+  const decoded = new TextDecoder(utf16 ? encoding : 'utf-8').decode(bytes.subarray(start))
+  if (utf16 && decoded.includes('\u0000')) return NOT_TEXT
   if (decoded.length === 0) {
     return { isText: true, text: '', encoding, truncated, lineCount: 0 }
   }

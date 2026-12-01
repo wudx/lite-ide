@@ -58,6 +58,7 @@ Built on **Tauri v2 + Rust**, LiteIDE reuses the OS native WebView (Windows WebV
   - **Images / SVG**: Checkerboard transparency background, zoom, and pan;
   - **Audio Files**: Built-in waveform visualization and playback controls;
   - **Binary Fallback Card**: Displays size, encoding, and metadata for arbitrary binary files without freezing the editor.
+- **Drop Files from Anywhere**: Drag files from your system straight into the window, no project import needed: text files open editable in the code editor (saving places them into the current project), while images, audio, video and binary files preview read-only.
 
 <table>
   <tr>

@@ -28,10 +28,15 @@ import {
   requestRevertFile,
   requestSaveFile,
   saveUntitledAs,
+  virtualDisplayName,
 } from '../close-guards'
 import { copyTextToClipboard } from '../clipboard'
-import { EditorBufferKey, untitledDisplayNameOf } from '../editor-buffers'
-import { ExternalFilesKey, isExternalPath } from '../external-files'
+import {
+  EditorBufferKey,
+  isVirtualPath,
+  untitledDisplayNameOf,
+} from '../editor-buffers'
+import { ExternalFilesKey, canEditExternal, isExternalPath } from '../external-files'
 import { formatBytes } from '../format'
 import { getI18n } from '../i18n'
 import { joinNativePath } from '../paths'
@@ -97,8 +102,9 @@ export function PreviewHost(props: PreviewHostProps) {
   const i18n = getI18n(props.kernel)
   const providers = props.kernel.contributions('previewer.provider')
 
-  // Entry behind the selected "external:<n>" tab, if any. External files are
-  // shown by the built-in ExternalFileView instead of the previewer pipeline.
+  // Entry behind the selected "external:<n>" tab, if any. Editable text is
+  // seeded as an editor buffer and rendered through the previewer pipeline;
+  // every other external file is shown by the built-in ExternalFileView.
   const externalEntry = createMemo(() => {
     const path = selection.selectedPath()
     if (!path || !externals || !isExternalPath(path)) return undefined
@@ -135,17 +141,28 @@ export function PreviewHost(props: PreviewHostProps) {
   })
 
   const matchedProviders = createMemo(() => {
-    // External files never reach previewer providers: their content lives in
-    // memory, not behind the workspace backend. Guarded on the selected path
-    // (not on entry existence) so a released entry can't fall back into the
-    // provider pipeline and hit the backend with a virtual path.
-    const path = selection.selectedPath()
-    if (path && isExternalPath(path)) return []
     const meta = selection.fileMeta()
     if (!meta) return []
-    return providers()
-      .filter((p) => p.canHandle(meta))
-      .sort((a, b) => b.priority - a.priority)
+    const candidates = providers()
+    if (isExternalPath(selection.selectedPath() ?? '')) {
+      // Only editable external text reaches providers: its content lives in an
+      // editor buffer, so just the buffer-backed (editable) ones may render
+      // it. Everything else never reaches a provider — and a virtual path
+      // must not be handed to one that reads through the workspace backend.
+      if (!canEditExternal(externalEntry())) return []
+      return candidates
+        .filter((p) => p.editable === true && p.canHandle(meta))
+        .sort((a, b) => b.priority - a.priority)
+    }
+    return candidates.filter((p) => p.canHandle(meta)).sort((a, b) => b.priority - a.priority)
+  })
+
+  // External entry for the read-only ExternalFileView: media and binary
+  // files, plus text that has no buffer-backed provider to edit it with.
+  const readOnlyExternal = createMemo(() => {
+    const entry = externalEntry()
+    if (!entry) return undefined
+    return canEditExternal(entry) && matchedProviders().length > 0 ? undefined : entry
   })
 
   const activeProvider = createMemo(() => {
@@ -216,7 +233,7 @@ export function PreviewHost(props: PreviewHostProps) {
     const target = selection.pendingSaveAs()
     if (!target) return
 
-    setSaveAsName(untitledDisplayNameOf(target))
+    setSaveAsName(virtualDisplayName(selection, target))
     setSaveAsError(selection.pendingSaveAsError())
     saveAsInput?.focus()
     saveAsInput?.select()
@@ -381,7 +398,7 @@ export function PreviewHost(props: PreviewHostProps) {
                 <div
                   role="tab"
                   aria-selected={isActive()}
-                  title={tab.relPath}
+                  title={isVirtualPath(tab.relPath) ? tab.name : tab.relPath}
                   data-tab-drag-id={tab.relPath}
                   {...tabDrag.tabHandlers(tab.relPath)}
                   class={`group relative flex items-center gap-1.5 min-w-[96px] max-w-[220px] text-xs transition-colors duration-150 shrink-0 ${
@@ -472,7 +489,7 @@ export function PreviewHost(props: PreviewHostProps) {
         </div>
       </Show>
 
-      {/* Save-as popover for untitled buffers */}
+      {/* Save-as popover for untitled and external buffers */}
       <Show when={selection.pendingSaveAs()}>
         {(target) => (
           <div
@@ -486,7 +503,9 @@ export function PreviewHost(props: PreviewHostProps) {
               }}
             >
               <div class="px-0.5 pb-1.5 text-[10.5px] font-medium text-[var(--text-muted)] uppercase tracking-wider">
-                {i18n.t('preview.saveAs.title', { name: untitledDisplayNameOf(target()) })}
+                {i18n.t('preview.saveAs.title', {
+                  name: virtualDisplayName(selection, target()),
+                })}
               </div>
               <input
                 ref={(el) => (saveAsInput = el)}
@@ -511,7 +530,12 @@ export function PreviewHost(props: PreviewHostProps) {
                   }
                 >
                   {(err) => (
-                    <span class="text-[10.5px] text-[var(--danger-text)] truncate">{err()}</span>
+                    <span
+                      title={err()}
+                      class="text-[10.5px] text-[var(--danger-text)] truncate"
+                    >
+                      {err()}
+                    </span>
                   )}
                 </Show>
               </div>
@@ -535,7 +559,7 @@ export function PreviewHost(props: PreviewHostProps) {
                           <ChevronRight class="w-3 h-3 shrink-0 text-[var(--text-muted)]/60" />
                         </Show>
                         <span
-                          title={relPath()}
+                          title={externalEntry()?.name ?? relPath()}
                           class={`truncate leading-normal ${
                             isLast()
                               ? 'text-[var(--text-primary)] font-medium'
@@ -617,7 +641,8 @@ export function PreviewHost(props: PreviewHostProps) {
               <Show when={currentBuffer()}>
                 {(buf) => (
                   <div class="flex items-center gap-1.5">
-                    <Show when={buf().dirty && !buf().untitled}>
+                    {/* Virtual buffers have no disk copy to revert to. */}
+                    <Show when={buf().dirty && !isVirtualPath(buf().relPath)}>
                       <button
                         type="button"
                         title={i18n.t('preview.revertTitle')}
@@ -627,7 +652,11 @@ export function PreviewHost(props: PreviewHostProps) {
                         <RotateCcw class="w-3 h-3" />
                         <span>{i18n.t('preview.revert')}</span>
                       </button>
+                    </Show>
 
+                    {/* Saving a dropped file goes through save-as into the
+                        project; untitled buffers keep using Ctrl+S / close. */}
+                    <Show when={buf().dirty && !buf().untitled}>
                       <button
                         type="button"
                         disabled={buf().readOnly || buf().saving}
@@ -642,9 +671,14 @@ export function PreviewHost(props: PreviewHostProps) {
                       </button>
                     </Show>
 
+                    {/* An external buffer is not saved into the project until
+                        it gets a path via save-as, so never call it saved. */}
                     <Show
                       when={
-                        !buf().dirty && !buf().readOnly && activeProvider()?.editable === true
+                        !buf().dirty &&
+                        !buf().readOnly &&
+                        !externalEntry() &&
+                        activeProvider()?.editable === true
                       }
                     >
                       <span class="px-2 py-0.5 rounded-full text-[11px] text-[var(--text-muted)] flex items-center gap-1 select-none">
@@ -729,7 +763,7 @@ export function PreviewHost(props: PreviewHostProps) {
           }
         >
           <Show
-            when={externalEntry()}
+            when={readOnlyExternal()}
             fallback={
               <>
                 <Show when={selection.error()}>
@@ -858,28 +892,31 @@ export function PreviewHost(props: PreviewHostProps) {
               {i18n.t('preview.tabMenu.closeAll')}
             </button>
             <div class="my-1 border-t border-[var(--border-subtle)]" />
-            <button
-              type="button"
-              class="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-[var(--bg-hover)] transition-colors"
-              onClick={() => {
-                const target = menu().relPath
-                setTabMenu(null)
-                void copyTabPath(target, false)
-              }}
-            >
-              {i18n.t('common.copyPath')}
-            </button>
-            <button
-              type="button"
-              class="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-[var(--bg-hover)] transition-colors"
-              onClick={() => {
-                const target = menu().relPath
-                setTabMenu(null)
-                void copyTabPath(target, true)
-              }}
-            >
-              {i18n.t('common.copyRelativePath')}
-            </button>
+            {/* Virtual buffers have no path to copy (only an in-memory key). */}
+            <Show when={!isVirtualPath(menu().relPath)}>
+              <button
+                type="button"
+                class="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-[var(--bg-hover)] transition-colors"
+                onClick={() => {
+                  const target = menu().relPath
+                  setTabMenu(null)
+                  void copyTabPath(target, false)
+                }}
+              >
+                {i18n.t('common.copyPath')}
+              </button>
+              <button
+                type="button"
+                class="w-full px-2.5 py-1.5 rounded-lg text-left hover:bg-[var(--bg-hover)] transition-colors"
+                onClick={() => {
+                  const target = menu().relPath
+                  setTabMenu(null)
+                  void copyTabPath(target, true)
+                }}
+              >
+                {i18n.t('common.copyRelativePath')}
+              </button>
+            </Show>
           </div>
         )}
       </Show>

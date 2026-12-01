@@ -1,8 +1,15 @@
 import { expect, test, type Page } from '@playwright/test'
 
 // 拖入外部文件：模拟 OS 级文件拖放（DataTransfer + DragEvent 派发到 window），
-// 断言外部只读页签、专用视图（文本/图片/二进制）与拖放遮罩的出现与消失。
+// 断言文本进入可编辑的代码视图并经另存为落入项目、其余类型走只读视图
+// （图片/二进制/超限文本），以及拖放遮罩的出现与消失。
 test.use({ viewport: { width: 1100, height: 720 }, reducedMotion: 'reduce' })
+
+const SAVE_AS_PLACEHOLDER = 'notes.md 或 src/notes.md'
+
+function activeWorkspace(page: Page) {
+  return page.locator('section[data-active="true"]')
+}
 
 interface DropFile {
   name: string
@@ -54,7 +61,9 @@ async function fireDragEvent(page: Page, type: 'dragenter' | 'dragleave'): Promi
   }, type)
 }
 
-test('dropped text file opens as a read-only external tab', async ({ page }, testInfo) => {
+test('dropped text file opens editable and saves into the project on demand', async ({
+  page,
+}, testInfo) => {
   const consoleErrors: string[] = []
   page.on('console', (msg) => {
     if (msg.type() === 'error') consoleErrors.push(msg.text())
@@ -70,25 +79,152 @@ test('dropped text file opens as a read-only external tab', async ({ page }, tes
 
   await dropFromOS(page, [TEXT_FILE])
 
-  const tab = page.getByRole('tab', { name: 'hello.txt' })
-  await expect(tab).toBeVisible()
+  const workspace = activeWorkspace(page)
+  const tab = workspace.getByRole('tab', { name: 'hello.txt' })
   await expect(tab).toHaveAttribute('aria-selected', 'true')
-  await expect(page.locator('pre')).toContainText('hello from the operating system')
-  await expect(page.getByText('外部文件', { exact: true })).toBeVisible()
+
+  // 文本进入代码编辑器而非只读视图；带外部文件徽章，且不算"已保存"。
+  const editor = workspace.locator('.cm-content')
+  await expect(editor).toContainText('hello from the operating system')
+  await expect(workspace.locator('pre')).toHaveCount(0)
+  await expect(workspace.getByText('外部文件', { exact: true })).toBeVisible()
+  await expect(workspace.getByText('已保存', { exact: true })).toHaveCount(0)
+  await expect(workspace.getByTitle('有未保存的更改')).toHaveCount(0)
 
   // 拖放不得触发 webview 导航。
   expect(new URL(page.url()).pathname).toBe('/')
 
-  // 切回项目文件页签再切回外部页签，验证两类页签可自由切换。
-  await page.getByRole('tab', { name: 'README.md' }).click()
-  await expect(page.getByRole('tab', { name: 'hello.txt' })).toHaveAttribute(
-    'aria-selected',
-    'false',
-  )
-  await page.getByRole('tab', { name: 'hello.txt' }).click()
-  await expect(page.locator('pre')).toContainText('hello from the operating system')
-
+  // 切到项目文件页签再切回：内容保持，仍是同一个可编辑缓冲。
+  await workspace.getByRole('tab', { name: 'README.md' }).click()
+  await expect(tab).toHaveAttribute('aria-selected', 'false')
+  await tab.click()
+  await expect(editor).toContainText('hello from the operating system')
   await page.screenshot({ path: testInfo.outputPath('external-text.png'), animations: 'disabled' })
+
+  // 编辑 → 脏标记；工具栏出现「保存」按钮（虚拟缓冲没有可还原的磁盘副本，故无「还原」），
+  // 点击走另存为弹层（预填原文件名），不会直接写盘。
+  await editor.click()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.type(' edited')
+  await expect(workspace.getByTitle('有未保存的更改')).toBeVisible()
+  await expect(workspace.getByText('未保存', { exact: true })).toBeVisible()
+  const saveButton = workspace.getByTitle('保存文件 (Ctrl+S)')
+  await expect(saveButton).toBeVisible()
+  await expect(workspace.getByTitle('还原未保存的更改')).toHaveCount(0)
+  await saveButton.click()
+  const saveAsInput = workspace.getByPlaceholder(SAVE_AS_PLACEHOLDER)
+  await expect(saveAsInput).toBeVisible()
+  await expect(saveAsInput).toHaveValue('hello.txt')
+  await expect(workspace.getByText('保存 hello.txt', { exact: true })).toBeVisible()
+  await page.screenshot({
+    path: testInfo.outputPath('external-save-as.png'),
+    animations: 'disabled',
+  })
+
+  // 存入项目内嵌套路径：页签转为普通项目文件，资源管理器出现新文件。
+  await saveAsInput.fill('dropped/hello.txt')
+  await saveAsInput.press('Enter')
+  await expect(saveAsInput).toBeHidden()
+  await expect(workspace.getByText('外部文件', { exact: true })).toHaveCount(0)
+  await expect(workspace.getByText('已保存', { exact: true })).toBeVisible()
+  await expect(workspace.getByRole('navigation', { name: '文件路径' })).toContainText('dropped')
+  await page.getByRole('treeitem', { name: 'dropped', exact: true }).click()
+  await expect(page.getByRole('treeitem', { name: 'hello.txt' })).toBeVisible()
+
+  // 之后就是普通文件：出现「还原」，再编辑 Ctrl+S 直接写盘，不再弹另存为。
+  await editor.click()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.type(' again')
+  await expect(workspace.getByText('未保存', { exact: true })).toBeVisible()
+  await expect(workspace.getByTitle('还原未保存的更改')).toBeVisible()
+  await page.keyboard.press('Control+s')
+  await expect(workspace.getByText('已保存', { exact: true })).toBeVisible()
+  await expect(saveAsInput).toHaveCount(0)
+
+  // 关闭后从资源管理器重新打开，确认内容确实落盘，而不只是留在内存缓冲里。
+  await page.keyboard.press('Control+w')
+  await expect(tab).toHaveCount(0)
+  await page.getByRole('treeitem', { name: 'hello.txt' }).click()
+  await expect(workspace.locator('.cm-content')).toContainText('second line edited again')
+
+  expect(consoleErrors).toEqual([])
+})
+
+test('closing an edited dropped tab asks to save and discards cleanly', async ({ page }) => {
+  const consoleErrors: string[] = []
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text())
+  })
+  page.on('pageerror', (err) => consoleErrors.push(String(err)))
+
+  await page.goto('/')
+  await expect(page.getByRole('tree')).toBeVisible()
+
+  await dropFromOS(page, [TEXT_FILE])
+  const workspace = activeWorkspace(page)
+  const tab = workspace.getByRole('tab', { name: 'hello.txt' })
+  await workspace.locator('.cm-content').click()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.type('!')
+  await expect(workspace.getByTitle('有未保存的更改')).toBeVisible()
+
+  const dialog = page.getByRole('dialog')
+
+  // 关闭脏页签先确认；取消则页签保留（标题栏的关闭叉号同名，按文本定位操作按钮）。
+  await page.keyboard.press('Control+w')
+  await expect(dialog).toContainText('是否保存对“hello.txt”所做的更改？')
+  await dialog.getByText('取消', { exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await expect(tab).toBeVisible()
+
+  // 选"保存"转到另存为弹层并中止关闭（关闭动作留给用户保存后重来）。
+  await page.keyboard.press('Control+w')
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
+  const saveAsInput = workspace.getByPlaceholder(SAVE_AS_PLACEHOLDER)
+  await expect(saveAsInput).toBeVisible()
+  await expect(tab).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(saveAsInput).toBeHidden()
+
+  // 选"不保存"丢弃更改并关闭页签。
+  await page.keyboard.press('Control+w')
+  await dialog.getByRole('button', { name: '不保存', exact: true }).click()
+  await expect(tab).toHaveCount(0)
+
+  expect(consoleErrors).toEqual([])
+})
+
+test('oversized dropped text stays read-only with a truncation notice', async ({ page }) => {
+  const consoleErrors: string[] = []
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text())
+  })
+  page.on('pageerror', (err) => consoleErrors.push(String(err)))
+
+  await page.goto('/')
+  await expect(page.getByRole('tree')).toBeVisible()
+
+  // 超过 2MB 解码上限的文本在页面内构造，避免经测试协议传输大负载。
+  await page.evaluate(() => {
+    const dt = new DataTransfer()
+    dt.items.add(
+      new File(['x'.repeat(2 * 1024 * 1024 + 16)], 'big.log', { type: 'text/plain' }),
+    )
+    window.dispatchEvent(
+      new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }),
+    )
+  })
+
+  const workspace = activeWorkspace(page)
+  await expect(workspace.getByRole('tab', { name: 'big.log' })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  )
+  await expect(workspace.getByText('文件较大，仅加载前 2.0 MB')).toBeVisible()
+  // 只是截断副本，不进入编辑器。
+  await expect(workspace.locator('.cm-editor')).toHaveCount(0)
+  await expect(workspace.locator('pre')).toContainText('xxxx')
+
   expect(consoleErrors).toEqual([])
 })
 

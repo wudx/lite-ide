@@ -10,7 +10,7 @@ import {
   requestSaveFile,
 } from '../close-guards'
 import { EditorBufferKey } from '../editor-buffers'
-import { ExternalFilesKey, type ExternalFileEntry } from '../external-files'
+import { ExternalFilesKey, canEditExternal, type ExternalFileEntry } from '../external-files'
 import { getI18n } from '../i18n'
 import { SettingsDialogKey } from '../dialogs'
 import { CodeNavigationKey } from '../navigation'
@@ -43,9 +43,11 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
     const layout = props.kernel.get(LayoutStateKey)
 
     /**
-     * Opens files dropped from the OS as read-only external tabs in the
-     * active project. Unreadable sources are skipped (with a console note)
-     * instead of failing the whole drop.
+     * Opens files dropped from the OS as external tabs in the active project.
+     * Editable text is seeded as an editor buffer first so the code view
+     * finds it instead of reading the virtual path through the backend; other
+     * kinds stay read-only. Unreadable sources are skipped (with a console
+     * note) instead of failing the whole drop.
      */
     const openDroppedFiles = async (files: File[]) => {
       const projects = props.kernel.projects()
@@ -54,10 +56,12 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
       const scope = projects.find((p) => p.id === activeId) ?? projects[0]
       const externals = scope.tryGet(ExternalFilesKey)
       const selection = scope.tryGet(ProjectSelectionKey)
+      const buffers = scope.tryGet(EditorBufferKey)
       if (!externals || !selection) return
       for (const file of files) {
         try {
           const entry: ExternalFileEntry = await externals.open(file)
+          if (canEditExternal(entry)) buffers?.seedExternal(entry)
           selection.openExternalTab(entry)
         } catch (err) {
           console.warn('[lite-ide] skipped dropped file:', file.name, err)

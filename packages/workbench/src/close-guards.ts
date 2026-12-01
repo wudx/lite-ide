@@ -3,17 +3,31 @@ import { ConfirmDialogKey } from './dialogs'
 import {
   EditorBufferKey,
   isUntitledPath,
+  isVirtualPath,
   untitledDisplayNameOf,
 } from './editor-buffers'
-import { ExternalFilesKey } from './external-files'
+import { ExternalFilesKey, isExternalPath } from './external-files'
 import { getI18n, type TranslateFn } from './i18n'
-import { ProjectSelectionKey, WorkspaceBackendKey } from './services'
+import { ProjectSelectionKey, WorkspaceBackendKey, type ProjectSelectionService } from './services'
 
 const MAX_DETAIL_ITEMS = 5
 
 export interface SaveAsResult {
   ok: boolean
   error: string | null
+}
+
+/**
+ * Name offered when saving a virtual buffer: its tab name (for a dropped file
+ * that is the file's own name), else the "Untitled-N" default.
+ */
+export function virtualDisplayName(
+  selection: Pick<ProjectSelectionService, 'openTabs'>,
+  relPath: string,
+): string {
+  const tabName = selection.openTabs().find((t) => t.relPath === relPath)?.name
+  if (tabName) return tabName
+  return isUntitledPath(relPath) ? untitledDisplayNameOf(relPath) : relPath
 }
 
 /**
@@ -51,10 +65,11 @@ export function parseSaveTarget(
 }
 
 /**
- * Saves an untitled buffer under a user-chosen path inside the project.
- * Missing parent directories are created best-effort; the backend createFile
- * remains the source of truth and surfaces real failures. On save failure the
- * buffer and tab roll back to the untitled path so the popover stays usable.
+ * Saves an untitled or external buffer under a user-chosen path inside the
+ * project. Missing parent directories are created best-effort; the backend
+ * createFile remains the source of truth and surfaces real failures. On save
+ * failure the buffer and tab roll back to the virtual path so the popover
+ * stays usable.
  */
 export async function saveUntitledAs(
   kernel: AppKernel,
@@ -64,7 +79,7 @@ export async function saveUntitledAs(
 ): Promise<SaveAsResult> {
   const i18n = getI18n(kernel)
   const buffers = scope.tryGet(EditorBufferKey)
-  if (!buffers || !isUntitledPath(untitledRelPath)) {
+  if (!buffers || !isVirtualPath(untitledRelPath)) {
     return { ok: false, error: i18n.t('saveAs.error.notUntitled') }
   }
   if (!buffers.getBuffer(untitledRelPath)) {
@@ -89,7 +104,7 @@ async function saveUntitledToRelPath(
   const i18n = getI18n(kernel)
   const buffers = scope.tryGet(EditorBufferKey)
   const selection = scope.get(ProjectSelectionKey)
-  if (!buffers || !isUntitledPath(untitledRelPath)) {
+  if (!buffers || !isVirtualPath(untitledRelPath)) {
     return { ok: false, error: i18n.t('saveAs.error.notUntitled') }
   }
   if (!buffers.getBuffer(untitledRelPath)) {
@@ -110,60 +125,102 @@ async function saveUntitledToRelPath(
       }
     }
     await backend.createFile(scope.id, targetRel)
+    if (selection.openTabs().some((t) => t.relPath === targetRel)) {
+      // createFile succeeded, so the file did not exist, yet a tab holds its
+      // path: that is a tab for a file deleted from disk. Writing there would
+      // silently displace its buffer, so back off and leave the path to it.
+      await backend.deletePath(scope.id, targetRel).catch(() => {})
+      return { ok: false, error: i18n.t('saveAs.error.alreadyOpen') }
+    }
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) }
   }
 
+  // Write before moving the tab. The buffer turns file-backed and enters its
+  // saving state in the same synchronous step, so no watcher delta can reload
+  // it from the empty file createFile just made; and if the write fails the
+  // selection is untouched (only the buffer rolls back to its virtual path).
   buffers.renamePaths(untitledRelPath, targetRel, false)
-  await selection.renamePaths(untitledRelPath, targetRel, false)
-
-  const ok = await buffers.saveBuffer(targetRel)
-  if (!ok) {
+  if (!(await buffers.saveBuffer(targetRel))) {
+    const saveError = buffers.getBuffer(targetRel)?.saveError
     buffers.renamePaths(targetRel, untitledRelPath, false)
-    await selection.renamePaths(targetRel, untitledRelPath, false)
-    const saveError = buffers.getBuffer(untitledRelPath)?.saveError
+    // createFile already made the (still empty) target: remove it so the
+    // user can retry with the same name instead of hitting "already exists".
+    await backend.deletePath(scope.id, targetRel).catch(() => {})
     return { ok: false, error: saveError ?? i18n.t('saveAs.error.saveFailed') }
+  }
+
+  await selection.renamePaths(untitledRelPath, targetRel, false)
+  // File-backed now: the dropped snapshot behind an external buffer is spent.
+  if (isExternalPath(untitledRelPath)) {
+    scope.tryGet(ExternalFilesKey)?.release(untitledRelPath)
   }
   return { ok: true, error: null }
 }
 
 /**
- * Entry point for saving an untitled buffer. On desktop (where the backend
- * offers a native save dialog) this behaves like VSCode: the OS file picker
- * opens rooted at the project folder and the chosen location is saved to.
- * In the browser (mock backend) it falls back to the inline save-as popover.
- * Returns whether the buffer was actually saved.
+ * Entry point for saving an untitled or external buffer. On desktop (where the
+ * backend offers a native save dialog) the OS file picker opens rooted at the
+ * project folder and the chosen location is saved to. In the browser (mock
+ * backend) it falls back to the inline save-as popover. Resolves to the
+ * project path the buffer was saved under, or null when it was not saved.
  */
 export async function requestUntitledSave(
   kernel: AppKernel,
   scope: ProjectScope,
   untitledRelPath: string,
-): Promise<boolean> {
+): Promise<string | null> {
   const backend = kernel.get(WorkspaceBackendKey)
   const selection = scope.get(ProjectSelectionKey)
 
   if (backend.pickSavePath) {
     const i18n = getI18n(kernel)
-    const picked = await backend.pickSavePath(scope.id, untitledDisplayNameOf(untitledRelPath), {
-      title: i18n.t('dialog.saveUntitledTitle'),
-      outsideProjectMessage: i18n.t('dialog.saveOutsideProject'),
-    })
-    if (!picked) return false
+    const picked = await backend.pickSavePath(
+      scope.id,
+      virtualDisplayName(selection, untitledRelPath),
+      {
+        title: i18n.t(
+          isExternalPath(untitledRelPath) ? 'dialog.saveExternalTitle' : 'dialog.saveUntitledTitle',
+        ),
+        outsideProjectMessage: i18n.t('dialog.saveOutsideProject'),
+      },
+    )
+    if (!picked) return null
     const result = await saveUntitledToRelPath(kernel, scope, untitledRelPath, picked)
-    if (result.ok) return true
+    if (result.ok) return picked
     // Surface the failure in the inline popover so the user can retry.
     selection.requestSaveAs(untitledRelPath, result.error)
-    return false
+    return null
   }
 
   selection.requestSaveAs(untitledRelPath)
-  return false
+  return null
 }
 
 function baseNameOf(relPath: string): string {
   const normalized = relPath.replace(/\\/g, '/')
   const idx = normalized.lastIndexOf('/')
   return idx === -1 ? normalized : normalized.slice(idx + 1)
+}
+
+/**
+ * File name in an unsaved-changes prompt: real files by their name, virtual
+ * buffers by their tab name ("hello.txt"), so the "untitled:<n>" /
+ * "external:<n>" keys never reach the user.
+ */
+function displayNameOf(
+  selection: Pick<ProjectSelectionService, 'openTabs'>,
+  relPath: string,
+): string {
+  return isVirtualPath(relPath) ? virtualDisplayName(selection, relPath) : baseNameOf(relPath)
+}
+
+/** Entry in an unsaved-changes details list: same rule, real files by path. */
+function displayPathOf(
+  selection: Pick<ProjectSelectionService, 'openTabs'>,
+  relPath: string,
+): string {
+  return isVirtualPath(relPath) ? virtualDisplayName(selection, relPath) : relPath
 }
 
 function formatDetails(paths: string[], t: TranslateFn): string[] {
@@ -186,6 +243,8 @@ async function confirmAndCloseTabs(
   const buffers = scope.tryGet(EditorBufferKey)
   const dialogs = kernel.tryGet(ConfirmDialogKey)
   const dirtyTargets = buffers ? targetPaths.filter((p) => buffers.isDirty(p)) : []
+  // Saving may move a buffer: a virtual path lands on the chosen project path.
+  const savedPaths = new Map<string, string>()
 
   if (dirtyTargets.length > 0) {
     if (!dialogs) return false
@@ -193,9 +252,14 @@ async function confirmAndCloseTabs(
     const choice = await dialogs.confirm({
       title: i18n.t('confirm.unsavedTitle'),
       message: single
-        ? i18n.t('confirm.closeTabs.messageOne', { name: baseNameOf(dirtyTargets[0]) })
+        ? i18n.t('confirm.closeTabs.messageOne', {
+            name: displayNameOf(selection, dirtyTargets[0]),
+          })
         : i18n.t('confirm.closeTabs.messageMany', { count: dirtyTargets.length }),
-      details: formatDetails(dirtyTargets, i18n.t),
+      details: formatDetails(
+        dirtyTargets.map((p) => displayPathOf(selection, p)),
+        i18n.t,
+      ),
       actions: [
         {
           id: 'save',
@@ -217,11 +281,12 @@ async function confirmAndCloseTabs(
     if (choice === 'cancel') return false
     if (choice === 'save' && buffers) {
       for (const path of dirtyTargets) {
-        const ok = await requestSaveFile(kernel, scope, path)
-        if (!ok) {
+        const savedPath = await requestSaveFile(kernel, scope, path)
+        if (!savedPath) {
           await selection.selectFile(path)
           return false
         }
+        savedPaths.set(path, savedPath)
       }
     }
   }
@@ -234,34 +299,38 @@ async function confirmAndCloseTabs(
 
   const externals = scope.tryGet(ExternalFilesKey)
   for (const path of targetPaths) {
-    buffers?.discardBuffer(path)
+    buffers?.discardBuffer(savedPaths.get(path) ?? path)
     externals?.release(path)
   }
   return true
 }
 
+/**
+ * Saves one open buffer: regular files write in place, while untitled and
+ * external buffers go through save-as (native dialog on desktop, inline
+ * popover in the browser). Resolves to the project path the buffer lives at
+ * afterwards — the chosen path after a save-as — or null when nothing was
+ * saved, so close flows abort cleanly.
+ */
 export async function requestSaveFile(
   kernel: AppKernel,
   scope: ProjectScope,
   relPath: string,
-): Promise<boolean> {
+): Promise<string | null> {
   const i18n = getI18n(kernel)
   const buffers = scope.tryGet(EditorBufferKey)
   const dialogs = kernel.tryGet(ConfirmDialogKey)
   const buf = buffers?.getBuffer(relPath)
   if (!buf || !buffers || buf.readOnly || buf.saving) {
-    return false
+    return null
   }
 
-  // Untitled buffers need a file name before anything can be written; open
-  // the native save dialog (desktop) or the save-as popover and report "not
-  // saved" so close flows abort cleanly.
-  if (isUntitledPath(relPath)) {
+  if (isVirtualPath(relPath)) {
     return requestUntitledSave(kernel, scope, relPath)
   }
 
   if (buf.conflict === 'none') {
-    return buffers.saveBuffer(relPath)
+    return (await buffers.saveBuffer(relPath)) ? relPath : null
   }
 
   if (dialogs) {
@@ -287,10 +356,10 @@ export async function requestSaveFile(
       ],
       cancelId: 'cancel',
     })
-    if (choice !== 'overwrite') return false
+    if (choice !== 'overwrite') return null
   }
 
-  return buffers.overwriteConflict(relPath)
+  return (await buffers.overwriteConflict(relPath)) ? relPath : null
 }
 
 export async function requestRevertFile(
@@ -302,7 +371,8 @@ export async function requestRevertFile(
   const buffers = scope.tryGet(EditorBufferKey)
   const dialogs = kernel.tryGet(ConfirmDialogKey)
   const buf = buffers?.getBuffer(relPath)
-  if (!buf || !buffers || !buf.dirty || isUntitledPath(relPath)) {
+  // Revert reloads from disk, which virtual buffers do not have.
+  if (!buf || !buffers || !buf.dirty || isVirtualPath(relPath)) {
     return false
   }
 
@@ -337,8 +407,8 @@ export async function requestCloseTab(
     if (!dialogs) return false
     const choice = await dialogs.confirm({
       title: i18n.t('confirm.unsavedTitle'),
-      message: i18n.t('confirm.closeTab.message', { name: baseNameOf(relPath) }),
-      details: [relPath],
+      message: i18n.t('confirm.closeTab.message', { name: displayNameOf(selection, relPath) }),
+      details: [displayPathOf(selection, relPath)],
       actions: [
         { id: 'save', label: i18n.t('confirm.closeTab.save'), variant: 'primary' },
         { id: 'discard', label: i18n.t('confirm.closeTab.dontSave'), variant: 'danger' },
@@ -349,8 +419,12 @@ export async function requestCloseTab(
 
     if (choice === 'cancel') return false
     if (choice === 'save') {
-      const ok = await requestSaveFile(kernel, scope, relPath)
-      if (!ok) return false
+      // A save-as moves the tab to its new project path: close that one.
+      const savedPath = await requestSaveFile(kernel, scope, relPath)
+      if (!savedPath) return false
+      await selection.closeTab(savedPath)
+      buffers?.discardBuffer(savedPath)
+      return true
     }
   }
 
@@ -399,7 +473,10 @@ export async function requestCloseProject(
         dirtyPaths.length === 1
           ? i18n.t('confirm.closeProject.messageOne')
           : i18n.t('confirm.closeProject.messageMany', { count: dirtyPaths.length }),
-      details: formatDetails(dirtyPaths, i18n.t),
+      details: formatDetails(
+        dirtyPaths.map((p) => displayPathOf(scope.get(ProjectSelectionKey), p)),
+        i18n.t,
+      ),
       actions: [
         { id: 'save', label: i18n.t('confirm.closeProject.saveAll'), variant: 'primary' },
         { id: 'discard', label: i18n.t('confirm.closeProject.discardClose'), variant: 'danger' },
@@ -410,12 +487,13 @@ export async function requestCloseProject(
 
     if (choice === 'cancel') return false
     if (choice === 'save' && buffers) {
-      // Untitled buffers need a user-chosen name; open the native save dialog
-      // (or popover) for each and abort the close instead of dropping changes.
+      // Untitled and external buffers need a user-chosen name; open the
+      // native save dialog (or popover) for each and abort the close instead
+      // of dropping changes.
       for (;;) {
-        const untitledDirty = [...buffers.dirtyPaths()].find((p) => isUntitledPath(p))
-        if (!untitledDirty) break
-        const saved = await requestUntitledSave(kernel, scope, untitledDirty)
+        const virtualDirty = [...buffers.dirtyPaths()].find((p) => isVirtualPath(p))
+        if (!virtualDirty) break
+        const saved = await requestUntitledSave(kernel, scope, virtualDirty)
         if (!saved) return false
       }
       const ok = await buffers.saveAllDirty()
@@ -436,7 +514,10 @@ export async function requestCloseWindow(kernel: AppKernel): Promise<boolean> {
     const buffers = scope.tryGet(EditorBufferKey)
     if (!buffers) continue
     for (const relPath of buffers.dirtyPaths()) {
-      dirtyEntries.push({ scope, label: `${scope.name}/${relPath}` })
+      dirtyEntries.push({
+        scope,
+        label: `${scope.name}/${displayPathOf(scope.get(ProjectSelectionKey), relPath)}`,
+      })
     }
   }
 
@@ -467,9 +548,9 @@ export async function requestCloseWindow(kernel: AppKernel): Promise<boolean> {
       const buffers = scope.tryGet(EditorBufferKey)
       if (!buffers || !buffers.hasDirtyFiles()) continue
       for (;;) {
-        const untitledDirty = [...buffers.dirtyPaths()].find((p) => isUntitledPath(p))
-        if (!untitledDirty) break
-        const saved = await requestUntitledSave(kernel, scope, untitledDirty)
+        const virtualDirty = [...buffers.dirtyPaths()].find((p) => isVirtualPath(p))
+        if (!virtualDirty) break
+        const saved = await requestUntitledSave(kernel, scope, virtualDirty)
         if (!saved) return false
       }
       const ok = await buffers.saveAllDirty()

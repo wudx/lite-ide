@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { DirEntry, FileMeta, FsDelta, ProjectInfo, TextPayload, WorkspaceBackend, WriteTextResult } from '@lite-ide/protocol'
 import {
+  canEditExternal,
   createExternalFileStore,
   EXTERNAL_PREFIX,
   EXTERNAL_TEXT_MAX_BYTES,
   isExternalPath,
 } from '../src/external-files'
+import { isVirtualPath } from '../src/editor-buffers'
 import { createProjectSelection } from '../src/services'
 
 function unreachable(name: string): never {
@@ -267,5 +269,36 @@ describe('project selection with external files', () => {
     expect(selection.selectedPath()).toBe(first.relPath)
     expect(selection.fileMeta()?.name).toBe('one.md')
     expect(selection.error()).toBeNull()
+  })
+})
+
+describe('canEditExternal / isVirtualPath', () => {
+  it('edits only fully decoded text', async () => {
+    const store = createExternalFileStore()
+    const text = await store.open(textFile('hello'))
+    const binary = await store.open(bytesFile([0x4d, 0x5a, 0x00], 'app.exe'))
+    const image = await store.open(new File([new Uint8Array([0x89])], 'a.png'))
+    const truncated = await store.open(textFile('x'.repeat(EXTERNAL_TEXT_MAX_BYTES + 1)))
+
+    expect(canEditExternal(text)).toBe(true)
+    expect(canEditExternal(binary)).toBe(false)
+    expect(canEditExternal(image)).toBe(false)
+    expect(canEditExternal(truncated)).toBe(false)
+    expect(canEditExternal(undefined)).toBe(false)
+  })
+
+  it('reports a UTF-8 BOM as "utf-8-bom" so a save restores it', async () => {
+    const store = createExternalFileStore()
+    const entry = await store.open(bytesFile([0xef, 0xbb, 0xbf, 0x68, 0x69], 'bom.txt'))
+    expect(entry.kind).toBe('text')
+    expect(entry.encoding).toBe('utf-8-bom')
+    expect(entry.text).toBe('hi')
+  })
+
+  it('treats both in-memory namespaces as virtual', () => {
+    expect(isVirtualPath(`${EXTERNAL_PREFIX}1`)).toBe(true)
+    expect(isVirtualPath('untitled:1')).toBe(true)
+    expect(isVirtualPath('src/external:1.ts')).toBe(false)
+    expect(isVirtualPath('README.md')).toBe(false)
   })
 })

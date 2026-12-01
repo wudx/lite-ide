@@ -74,9 +74,9 @@ export const WORKBENCH_ZH_CN: Record<string, string> = {
 
   // ExternalFileView（拖入的外部文件）
   'external.dropTitle': '释放以打开文件',
-  'external.dropSubtitle': '拖入的外部文件将以只读页签打开',
+  'external.dropSubtitle': '文本文件可在当前项目中编辑，其余文件只读预览',
   'external.badge': '外部文件',
-  'external.badgeTitle': '从系统拖入的文件，只读展示',
+  'external.badgeTitle': '从系统拖入的文件，尚未保存到项目；保存时需选择项目内的位置',
   'external.lines': '{count} 行',
   'external.truncated': '文件较大，仅加载前 {size}',
   'external.truncatedBadge': '已截断',
@@ -222,6 +222,7 @@ export const WORKBENCH_ZH_CN: Record<string, string> = {
   'saveAs.error.notUntitled': '不是未命名缓冲区。',
   'saveAs.error.missingUntitled': '未命名缓冲区已不存在。',
   'saveAs.error.saveFailed': '保存文件失败。',
+  'saveAs.error.alreadyOpen': '该路径已被打开的页签占用，请先关闭该页签',
   'confirm.andMore': '……另有 {count} 项',
   'confirm.unsavedTitle': '未保存的更改',
   'confirm.closeTabs.messageOne': '关闭前是否保存对“{name}”的更改？',
@@ -253,6 +254,7 @@ export const WORKBENCH_ZH_CN: Record<string, string> = {
   'confirm.closeWindow.saveAllExit': '全部保存并退出',
   'confirm.closeWindow.discardExit': '放弃并退出',
   'dialog.saveUntitledTitle': '保存未命名文件',
+  'dialog.saveExternalTitle': '保存到项目',
   'dialog.saveOutsideProject': '请选择项目文件夹内的路径。',
 }
 
@@ -326,9 +328,10 @@ export const WORKBENCH_EN_US: Record<string, string> = {
 
   // ExternalFileView (dropped external files)
   'external.dropTitle': 'Drop to open',
-  'external.dropSubtitle': 'Dropped files open as read-only tabs',
+  'external.dropSubtitle': 'Text files open editable in the active project; other files preview read-only',
   'external.badge': 'External file',
-  'external.badgeTitle': 'Dropped from the system; shown read-only',
+  'external.badgeTitle':
+    'Dropped from outside the project; saving asks for a location inside the project',
   'external.lines': '{count} lines',
   'external.truncated': 'Large file: showing the first {size}',
   'external.truncatedBadge': 'truncated',
@@ -477,6 +480,7 @@ export const WORKBENCH_EN_US: Record<string, string> = {
   'saveAs.error.notUntitled': 'Not an untitled buffer.',
   'saveAs.error.missingUntitled': 'Untitled buffer no longer exists.',
   'saveAs.error.saveFailed': 'Failed to save the file.',
+  'saveAs.error.alreadyOpen': 'Held by an open tab; close it first',
   'confirm.andMore': '...and {count} more',
   'confirm.unsavedTitle': 'Unsaved Changes',
   'confirm.closeTabs.messageOne': 'Do you want to save changes to "{name}" before closing?',
@@ -513,5 +517,6 @@ export const WORKBENCH_EN_US: Record<string, string> = {
   'confirm.closeWindow.saveAllExit': 'Save All & Exit',
   'confirm.closeWindow.discardExit': 'Discard & Exit',
   'dialog.saveUntitledTitle': 'Save Untitled File',
+  'dialog.saveExternalTitle': 'Save to Project',
   'dialog.saveOutsideProject': 'Please choose a location inside the project folder.',
 }

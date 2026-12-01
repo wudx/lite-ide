@@ -1,6 +1,7 @@
 import { createServiceKey, EventBus } from '@lite-ide/kernel'
 import type { FileMeta, FsDelta, TextPayload, WorkspaceBackend } from '@lite-ide/protocol'
 import { createMemo, createSignal, type Accessor } from 'solid-js'
+import { canEditExternal, isExternalPath, type ExternalFileEntry } from './external-files'
 
 export const DEFAULT_BUFFER_MAX_BYTES = 2 * 1024 * 1024
 const SELF_WRITE_WINDOW_MS = 1500
@@ -19,6 +20,14 @@ export function isUntitledPath(relPath: string): boolean {
 
 export function untitledDisplayNameOf(relPath: string): string {
   return `Untitled-${relPath.slice(UNTITLED_PREFIX.length)}`
+}
+
+/**
+ * Buffers of either virtual namespace (untitled: / external:) have no file in
+ * the project to write to: saving them means choosing a project path first.
+ */
+export function isVirtualPath(relPath: string): boolean {
+  return isUntitledPath(relPath) || isExternalPath(relPath)
 }
 
 export interface DocumentBuffer {
@@ -65,6 +74,12 @@ export interface EditorBufferService {
     knownModifiedMs?: number,
   ): Promise<DocumentBuffer>
   createUntitled(): DocumentBuffer
+  /**
+   * Seeds an editable buffer for a dropped text file ("external:<n>" tab).
+   * It starts clean against the dropped snapshot and has no disk backing:
+   * like an untitled buffer it can only be saved by choosing a project path.
+   */
+  seedExternal(entry: ExternalFileEntry): DocumentBuffer
   reloadBuffer(relPath: string, maxBytes?: number): Promise<DocumentBuffer>
   updateContent(relPath: string, content: string, lineCount: number): void
   /**
@@ -179,6 +194,12 @@ export function createEditorBufferService(
     maxBytes: number,
     knownMeta?: FileMeta,
   ): Promise<{ payload: TextPayload; meta: FileMeta | null }> {
+    // Single funnel for backend reads: virtual buffers (untitled:/external:)
+    // live in memory only, and a backend read would fail or (where ":" is
+    // legal in file names) silently open an unrelated project file.
+    if (isVirtualPath(relPath)) {
+      throw new Error(`Virtual buffer "${relPath}" has no disk backing`)
+    }
     const payloadPromise = backend.readText(projectId, relPath, maxBytes)
     const metaPromise = knownMeta
       ? Promise.resolve(knownMeta)
@@ -219,7 +240,9 @@ export function createEditorBufferService(
 
   async function saveBufferInternal(relPath: string): Promise<boolean> {
     const buf = buffers().get(relPath)
-    if (!buf || buf.readOnly || buf.saving || buf.untitled) {
+    // Virtual paths have no disk file: untitled ones are always unsaved,
+    // external ones must first be saved under a chosen project path.
+    if (!buf || buf.readOnly || buf.saving || isVirtualPath(relPath)) {
       return false
     }
 
@@ -365,6 +388,39 @@ export function createEditorBufferService(
       return buf
     },
 
+    seedExternal(entry: ExternalFileEntry): DocumentBuffer {
+      if (!canEditExternal(entry) || entry.text === null) {
+        throw new Error(`External file "${entry.name}" is not editable text`)
+      }
+      const buf: DocumentBuffer = {
+        relPath: entry.relPath,
+        content: entry.text,
+        // Clean baseline: the dropped snapshot stands in for the missing disk copy.
+        savedContent: entry.text,
+        encoding: entry.encoding,
+        diskModifiedMs: entry.modifiedMs,
+        totalBytes: entry.size,
+        loadedBytes: entry.size,
+        truncated: false,
+        maxBytes: DEFAULT_BUFFER_MAX_BYTES,
+        lineCount: entry.lineCount,
+        dirty: false,
+        saving: false,
+        saveError: null,
+        conflict: 'none',
+        diskRevision: 0,
+        readOnly: false,
+        readOnlyReason: null,
+        untitled: false,
+      }
+      setBuffers((prev) => {
+        const next = new Map(prev)
+        next.set(entry.relPath, buf)
+        return next
+      })
+      return buf
+    },
+
     async reloadBuffer(
       relPath: string,
       maxBytes?: number,
@@ -415,7 +471,9 @@ export function createEditorBufferService(
         return false
       }
 
-      if (saveOpts?.save && !buf.untitled) {
+      // Virtual paths have no file to write: apply the edit in memory only
+      // (it stays dirty until saved under a chosen project path).
+      if (saveOpts?.save && !isVirtualPath(relPath)) {
         recentSelfWrites.set(relPath, Date.now())
         patchBuffer(relPath, (prev) => ({
           ...prev,
@@ -470,7 +528,9 @@ export function createEditorBufferService(
 
     async overwriteConflict(relPath: string): Promise<boolean> {
       const buf = buffers().get(relPath)
-      if (!buf || buf.readOnly || buf.saving) {
+      // Virtual buffers never conflict with disk (deltas skip them) and must
+      // not be re-created on the backend under their key.
+      if (!buf || buf.readOnly || buf.saving || isVirtualPath(relPath)) {
         return false
       }
 
@@ -498,10 +558,10 @@ export function createEditorBufferService(
     },
 
     async saveAllDirty(): Promise<boolean> {
-      // Untitled buffers cannot be written without a user-chosen file name;
-      // callers route them through the save-as flow instead.
+      // Untitled and external buffers cannot be written without a
+      // user-chosen file name; callers route them through save-as instead.
       const targets = [...buffers().values()]
-        .filter((b) => b.dirty && !b.readOnly && !b.untitled)
+        .filter((b) => b.dirty && !b.readOnly && !isVirtualPath(b.relPath))
         .map((b) => b.relPath)
 
       let allOk = true
@@ -539,8 +599,11 @@ export function createEditorBufferService(
               relPath: mapped,
               conflict: 'none',
               // Saving an untitled buffer under a real path turns it into a
-              // regular file-backed buffer.
+              // regular file-backed buffer. Landing back on a virtual path
+              // (save-as rolled back) drops the failed write's error: the
+              // buffer is saved again through save-as, never by retrying it.
               untitled: isUntitledPath(mapped),
+              saveError: isVirtualPath(mapped) ? null : buf.saveError,
             })
           } else {
             next.set(path, buf)
@@ -602,13 +665,15 @@ export function createEditorBufferService(
       const candidates = new Set<string>()
       if (delta.overflow) {
         for (const path of currentBuffers.keys()) {
-          if (!isSuppressed(path) && !isUntitledPath(path)) {
+          if (!isSuppressed(path) && !isVirtualPath(path)) {
             candidates.add(path)
           }
         }
       } else {
         for (const path of delta.affectedPaths) {
-          if (currentBuffers.has(path) && !isSuppressed(path)) {
+          // Virtual keys are skipped too: on systems where ":" is legal in
+          // file names a real "external:1" must not be stat'ed into a buffer.
+          if (currentBuffers.has(path) && !isSuppressed(path) && !isVirtualPath(path)) {
             candidates.add(path)
           }
         }

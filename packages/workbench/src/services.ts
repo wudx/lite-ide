@@ -16,6 +16,7 @@ import {
   createEditorBufferService,
   EditorBufferKey,
   isUntitledPath,
+  isVirtualPath,
   untitledDisplayNameOf,
 } from './editor-buffers'
 import {
@@ -43,7 +44,7 @@ export interface ProjectSelectionService {
   readonly loading: Accessor<boolean>
   readonly error: Accessor<string | null>
   readonly preferredPreviewerId: Accessor<string | null>
-  /** Untitled buffer path awaiting a file name in the save-as popover. */
+  /** Virtual buffer (untitled / external) awaiting a file name in the save-as popover. */
   readonly pendingSaveAs: Accessor<string | null>
   /** Error to surface in the save-as popover when it opens. */
   readonly pendingSaveAsError: Accessor<string | null>
@@ -342,6 +343,61 @@ export function createProjectSelection(
     }
   }
 
+  // A closure function (not a method) so the fallbacks below can call it
+  // directly without relying on `this` binding of the returned object.
+  async function selectFile(
+    relPath: string,
+    options?: { preferredPreviewerId?: string | null; allowMissing?: boolean },
+  ) {
+    // Untitled buffers have no disk file to stat; activate their tab directly.
+    if (isUntitledPath(relPath)) {
+      openUntitledTabImpl(relPath, untitledDisplayNameOf(relPath))
+      return
+    }
+
+    // External files are described by their drop-time entry, not by the
+    // backend; activate directly (no-op when the entry was already released).
+    if (isExternalPath(relPath)) {
+      const meta = externalMetas.get(relPath)
+      if (meta) activateExternalTab(relPath, meta.name, meta)
+      return
+    }
+
+    const tabs = openTabs()
+    const existing = tabs.find((t) => t.relPath === relPath)
+    const explicitPref = options?.preferredPreviewerId
+    const targetPreferred =
+      explicitPref !== undefined ? explicitPref : (existing?.preferredPreviewerId ?? null)
+
+    if (!existing) {
+      setOpenTabs((prev) => [
+        ...prev,
+        {
+          relPath,
+          name: baseNameOf(relPath),
+          preferredPreviewerId: targetPreferred,
+        },
+      ])
+    } else if (explicitPref !== undefined && existing.preferredPreviewerId !== explicitPref) {
+      setOpenTabs((prev) =>
+        prev.map((tab) =>
+          tab.relPath === relPath ? { ...tab, preferredPreviewerId: explicitPref } : tab,
+        ),
+      )
+    }
+
+    if (
+      selectedPath() === relPath &&
+      fileMeta()?.relPath === relPath &&
+      !error()
+    ) {
+      setPreferredPreviewerIdState(targetPreferred)
+      return
+    }
+
+    await loadMeta(relPath, targetPreferred, options?.allowMissing ?? false)
+  }
+
   return {
     selectedPath,
     openTabs,
@@ -363,58 +419,7 @@ export function createProjectSelection(
       )
     },
 
-    async selectFile(
-      relPath: string,
-      options?: { preferredPreviewerId?: string | null; allowMissing?: boolean },
-    ) {
-      // Untitled buffers have no disk file to stat; activate their tab directly.
-      if (isUntitledPath(relPath)) {
-        openUntitledTabImpl(relPath, untitledDisplayNameOf(relPath))
-        return
-      }
-
-      // External files are described by their drop-time entry, not by the
-      // backend; activate directly (no-op when the entry was already released).
-      if (isExternalPath(relPath)) {
-        const meta = externalMetas.get(relPath)
-        if (meta) activateExternalTab(relPath, meta.name, meta)
-        return
-      }
-
-      const tabs = openTabs()
-      const existing = tabs.find((t) => t.relPath === relPath)
-      const explicitPref = options?.preferredPreviewerId
-      const targetPreferred =
-        explicitPref !== undefined ? explicitPref : (existing?.preferredPreviewerId ?? null)
-
-      if (!existing) {
-        setOpenTabs((prev) => [
-          ...prev,
-          {
-            relPath,
-            name: baseNameOf(relPath),
-            preferredPreviewerId: targetPreferred,
-          },
-        ])
-      } else if (explicitPref !== undefined && existing.preferredPreviewerId !== explicitPref) {
-        setOpenTabs((prev) =>
-          prev.map((tab) =>
-            tab.relPath === relPath ? { ...tab, preferredPreviewerId: explicitPref } : tab,
-          ),
-        )
-      }
-
-      if (
-        selectedPath() === relPath &&
-        fileMeta()?.relPath === relPath &&
-        !error()
-      ) {
-        setPreferredPreviewerIdState(targetPreferred)
-        return
-      }
-
-      await loadMeta(relPath, targetPreferred, options?.allowMissing ?? false)
-    },
+    selectFile,
 
     openUntitledTab(relPath: string, name: string) {
       openUntitledTabImpl(relPath, name)
@@ -447,7 +452,7 @@ export function createProjectSelection(
     async refreshCurrentFile() {
       const current = selectedPath()
       // Neither virtual namespace has a disk file to re-stat.
-      if (!current || isUntitledPath(current) || isExternalPath(current)) return
+      if (!current || isVirtualPath(current)) return
       await loadMeta(current, preferredPreviewerId())
     },
 
@@ -464,7 +469,7 @@ export function createProjectSelection(
 
       const fallback = nextTabs[idx] ?? nextTabs[idx - 1]
       if (fallback) {
-        await this.selectFile(fallback.relPath, {
+        await selectFile(fallback.relPath, {
           preferredPreviewerId: fallback.preferredPreviewerId,
         })
       } else {
@@ -481,7 +486,7 @@ export function createProjectSelection(
         currentTabs.filter((t) => t.relPath !== relPath).map((t) => t.relPath),
       )
       if (selectedPath() !== target.relPath) {
-        await this.selectFile(target.relPath, {
+        await selectFile(target.relPath, {
           preferredPreviewerId: target.preferredPreviewerId,
         })
       }
@@ -504,13 +509,20 @@ export function createProjectSelection(
       if (target) {
         // selectFile (not loadMeta) so an adjacent external tab activates
         // from its cached meta instead of hitting the backend.
-        await this.selectFile(target.relPath, {
+        await selectFile(target.relPath, {
           preferredPreviewerId: target.preferredPreviewerId,
         })
       }
     },
 
     async renamePaths(oldRelPath: string, newRelPath: string, isDir: boolean) {
+      // A tab leaving the external namespace (its save-as succeeded) no longer
+      // needs the drop-time meta. Rollbacks never move tabs back onto a
+      // virtual path, so a failed save keeps its meta.
+      if (isExternalPath(oldRelPath) && !isExternalPath(newRelPath)) {
+        externalMetas.delete(oldRelPath)
+      }
+
       let tabsChanged = false
       setOpenTabs((prev) => {
         const next = prev.map((tab) => {
@@ -540,7 +552,8 @@ export function createProjectSelection(
             name: baseNameOf(mappedSelected),
           })
         }
-        await loadMeta(mappedSelected, preferredPreviewerId())
+        // selectFile (not loadMeta) keeps virtual paths off the backend stat.
+        await selectFile(mappedSelected, { preferredPreviewerId: preferredPreviewerId() })
       }
     },
 
@@ -551,6 +564,9 @@ export function createProjectSelection(
       const nextTabs = currentTabs.filter((t) => !matchesPath(t.relPath, relPath, isDir))
       if (nextTabs.length !== currentTabs.length) {
         setOpenTabs(nextTabs)
+        forgetExternalPaths(
+          currentTabs.filter((t) => matchesPath(t.relPath, relPath, isDir)).map((t) => t.relPath),
+        )
       }
 
       if (!activePath || !matchesPath(activePath, relPath, isDir)) {
@@ -559,7 +575,7 @@ export function createProjectSelection(
 
       const fallback = nextTabs[Math.min(Math.max(activeIdx, 0), nextTabs.length - 1)]
       if (fallback) {
-        await this.selectFile(fallback.relPath, {
+        await selectFile(fallback.relPath, {
           preferredPreviewerId: fallback.preferredPreviewerId,
         })
       } else {
