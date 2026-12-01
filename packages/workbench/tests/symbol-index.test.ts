@@ -116,6 +116,58 @@ describe('extractDefinitions', () => {
     // Indented locals are not definitions.
     expect(defs.some((d) => d.name === 'local_var')).toBe(false)
   })
+
+  it('extracts methods whose signature wraps across lines', () => {
+    const content = [
+      '    /**',
+      '     * 初始化风领 SDK',
+      '     */',
+      '    protected initFenglingSdk(',
+      '        params: FenglingInitParams,',
+      '        onDone?: (err: any, res?: FenglingInitResult) => void',
+      '    ): void {',
+      '        const sdk = this.getSdk()',
+      '    }',
+      '',
+      '    run() {',
+      '        this.initFenglingSdk({',
+      '            isOpenLog: true,',
+      '        })',
+      '',
+      '        subscribe(',
+      "            'topic',",
+      '            (msg) => {',
+      '                handle(msg)',
+      '            },',
+      '        )',
+      '    }',
+    ].join('\n')
+    const defs = extractDefinitions('a.ts', 'js', content)
+
+    // The wrapped signature (nested callback parens in the params included)
+    // is a definition anchored at its opening line.
+    const def = defs.find((d) => d.name === 'initFenglingSdk')
+    expect(def?.kind).toBe('method')
+    expect(def?.line).toBe(4)
+    expect(def?.column).toBe(content.split('\n')[3].indexOf('initFenglingSdk') + 1)
+    // Receiver-qualified calls (`this.initFenglingSdk(`) never count.
+    expect(defs.filter((d) => d.name === 'initFenglingSdk')).toHaveLength(1)
+    // A wrapped bare call closes into `;`/nothing, not a body — not a def.
+    expect(defs.some((d) => d.name === 'subscribe')).toBe(false)
+  })
+
+  it('extracts Java-style wrapped signatures', () => {
+    const content = [
+      'public class Repo {',
+      '    public Result load(',
+      '            Context ctx) {',
+      '        return null;',
+      '    }',
+      '}',
+    ].join('\n')
+    const defs = extractDefinitions('a.java', 'brace', content)
+    expect(defs.find((d) => d.name === 'load')?.line).toBe(2)
+  })
 })
 
 describe('createSymbolIndexService over the mock backend', () => {

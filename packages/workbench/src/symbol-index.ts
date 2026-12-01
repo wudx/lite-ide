@@ -144,6 +144,54 @@ const DEFINITION_RULES: Record<SymbolLanguage, DefinitionRule[]> = {
   ],
 }
 
+/**
+ * Multi-line method signature openers: the line ends right after the
+ * parameter list's opening `(` (wrapped params), which the single-line
+ * method rules cannot match. The name must not be receiver-qualified
+ * (`this.foo(` is a call), and `closesAsMethodBody` re-checks that the
+ * argument list closes back into a body so wrapped call statements are
+ * rejected.
+ */
+const METHOD_OPEN_RE: Partial<Record<SymbolLanguage, RegExp>> = {
+  js: new RegExp(
+    `^[ \\t]+(?:(?:public|private|protected|static|readonly|async|override|abstract|get|set)\\s+)*` +
+      `(?<![$.\\w])(${JS_NAME})\\s*\\($`,
+    'd',
+  ),
+  // C-family / Java-ish: an optional loose type/modifier prefix stands in
+  // for the return type (`public Result load(`).
+  brace: new RegExp(
+    `^[ \\t]+(?:[\\w:<>,\\[\\]\\s&*]+\\s+)?(?<![$.\\w])(${WORD_NAME})\\s*\\($`,
+    'd',
+  ),
+}
+
+/** How far a wrapped signature may run before we stop looking for its `)`. */
+const METHOD_OPEN_MAX_LINES = 40
+
+/**
+ * True when the parameter list opened at `lines[i]`'s trailing `(` closes
+ * back into a function body: `…) : Ret? {`. A wrapped call statement closes
+ * with `)` followed by `;`, `,` or nothing, so it is rejected. Parens are
+ * counted blindly (strings and comments too) — the same accepted heuristic
+ * trade-off as the single-line rules.
+ */
+function closesAsMethodBody(lines: string[], i: number): boolean {
+  let depth = 1
+  const last = Math.min(lines.length, i + METHOD_OPEN_MAX_LINES)
+  for (let j = i + 1; j < last; j += 1) {
+    const text = lines[j]
+    for (let k = 0; k < text.length; k += 1) {
+      const ch = text[k]
+      if (ch === '(') depth += 1
+      else if (ch === ')' && --depth === 0) {
+        return /^\s*(?::[^{;]+)?\{/.test(text.slice(k + 1))
+      }
+    }
+  }
+  return false
+}
+
 const LANGUAGE_BY_EXT: Record<string, SymbolLanguage> = {
   ts: 'js', tsx: 'js', js: 'js', jsx: 'js', mjs: 'js', cjs: 'js',
   vue: 'js', svelte: 'js',
@@ -246,6 +294,22 @@ export function extractDefinitions(
       const groupStart = match.indices?.[1]?.[0]
       const column = (groupStart ?? (match.index ?? 0) + match[0].indexOf(name)) + 1
       defs.push({ name, kind: rule.kind, relPath, line: i + 1, column, text: trimmed })
+    }
+
+    const openRe = METHOD_OPEN_RE[language]
+    if (openRe) {
+      const open = raw.match(openRe)
+      if (
+        open !== null &&
+        open[1] &&
+        !JS_METHOD_BLACKLIST.has(open[1]) &&
+        closesAsMethodBody(lines, i)
+      ) {
+        const name = open[1]
+        const groupStart = open.indices?.[1]?.[0]
+        const column = (groupStart ?? (open.index ?? 0) + open[0].indexOf(name)) + 1
+        defs.push({ name, kind: 'method', relPath, line: i + 1, column, text: trimmed })
+      }
     }
   }
   return defs
