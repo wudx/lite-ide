@@ -1,0 +1,62 @@
+name: Release
+
+# 推送 v* 标签：构建 Windows 安装包并创建草稿 Release（手动发布即上线）。
+# 无标签手动触发（workflow_dispatch）：只构建不出包发布，用于试跑流水线。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      # 无标签的手动触发：只构建，产物可在 run 页 Artifacts 下载。
+      - name: Build (no release)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        run: pnpm tauri build
+
+      - name: Upload artifact (no release)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiteIDE-windows
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
+
+      # 标签触发：构建并以草稿 Release 上传 NSIS/MSI 安装包。
+      - name: Build and draft release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'LiteIDE ${{ github.ref_name }}'
+          releaseBody: '完整变更见提交历史。'
+          releaseDraft: true
+          prerelease: false

@@ -1,6 +1,6 @@
 [package]
 name = "lite-ide"
-version = "0.1.0"
+version = "0.1.1"
 description = "Lightweight, high-performance, micro-kernel cross-platform IDE"
 authors = ["LiteIDE"]
 edition = "2021"
