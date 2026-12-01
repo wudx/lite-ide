@@ -2,6 +2,7 @@ import type { ProjectScope } from '@lite-ide/kernel'
 import { formatBytes, getI18n, ProjectSelectionKey } from '@lite-ide/workbench'
 import { createMemo, Show } from 'solid-js'
 import { CodeStatsKey } from './stats'
+import { toggleWordWrap, wordWrap } from './wrap-state'
 
 export function CodeStatusBarItem(props: { scope?: ProjectScope }) {
   const i18n = createMemo(() => getI18n(props.scope))
@@ -44,6 +45,21 @@ export function CodeStatusBarItem(props: { scope?: ProjectScope }) {
           <span class="uppercase">{stats()?.encoding ?? file().encoding}</span>
           <span class="text-[var(--divider)]">·</span>
           <span>{formatBytes(stats()?.size ?? file().size)}</span>
+          <span class="text-[var(--divider)]">·</span>
+          <button
+            type="button"
+            data-testid="statusbar-word-wrap"
+            title={i18n().t('previewCode.status.wrapTitle')}
+            aria-pressed={wordWrap()}
+            class={`px-1.5 py-0.5 rounded-md transition-colors duration-150 ${
+              wordWrap()
+                ? 'text-[var(--accent)] bg-[var(--bg-hover)]'
+                : 'hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+            }`}
+            onClick={toggleWordWrap}
+          >
+            {i18n().t('previewCode.status.wrap')}
+          </button>
         </div>
       )}
     </Show>

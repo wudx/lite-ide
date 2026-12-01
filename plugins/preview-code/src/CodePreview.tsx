@@ -53,6 +53,7 @@ import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show, u
 import { CodeEditorCacheKey } from './editor-cache'
 import { CODEMIRROR_ZH_CN_PHRASES } from './i18n'
 import { CodeStatsKey } from './stats'
+import { wordWrap } from './wrap-state'
 
 const EXTENDED_MAX_BYTES = 10 * 1024 * 1024
 
@@ -77,6 +78,7 @@ const readOnlyCompartment = new Compartment()
 const listenerCompartment = new Compartment()
 const themeCompartment = new Compartment()
 const phrasesCompartment = new Compartment()
+const wrapCompartment = new Compartment()
 
 // Navigation reveal highlight: flashes the target line after a jump
 // (F12 / references panel row) and auto-clears shortly afterwards.
@@ -434,6 +436,10 @@ function getPhrasesExtension(locale: string): Extension {
   return locale === 'zh-CN' ? EditorState.phrases.of(CODEMIRROR_ZH_CN_PHRASES) : []
 }
 
+function getWrapExtension(): Extension {
+  return wordWrap() ? EditorView.lineWrapping : []
+}
+
 function buildEditorExtensions(
   readOnly: boolean,
   listenerExt: Extension,
@@ -462,6 +468,7 @@ function buildEditorExtensions(
       EditorView.editable.of(!readOnly),
     ]),
     listenerCompartment.of(listenerExt),
+    wrapCompartment.of(getWrapExtension()),
     EditorView.contentAttributes.of({ tabindex: '0' }),
     languageCompartment.of([]),
   ]
@@ -689,6 +696,7 @@ export default function CodePreview(props: PreviewProps) {
             listenerCompartment.reconfigure(listenerExt),
             themeCompartment.reconfigure(getEditorThemeExtension(mode, appearance)),
             phrasesCompartment.reconfigure(getPhrasesExtension(currentLocale)),
+            wrapCompartment.reconfigure(getWrapExtension()),
           ],
         })
         if (!revealTakesScroll) {
@@ -837,6 +845,20 @@ export default function CodePreview(props: PreviewProps) {
     try {
       view.dispatch({
         effects: phrasesCompartment.reconfigure(getPhrasesExtension(loc)),
+      })
+    } finally {
+      isApplyingExternal = false
+    }
+  })
+
+  // Keep CodeMirror word wrap synced with the global status-bar toggle.
+  createEffect(() => {
+    const wrap = wordWrap()
+    if (!view) return
+    isApplyingExternal = true
+    try {
+      view.dispatch({
+        effects: wrapCompartment.reconfigure(wrap ? EditorView.lineWrapping : []),
       })
     } finally {
       isApplyingExternal = false
