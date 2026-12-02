@@ -211,6 +211,9 @@ describe('git store (mock backend)', () => {
       log: async () => [],
       show: async () => [],
       readBlob: async () => null,
+      listRemotes: async () => [],
+      addRemote: async () => {},
+      removeRemote: async () => {},
     }
 
     const store = createGitStore('custom', fakeBackend)
@@ -279,6 +282,9 @@ describe('git store (mock backend)', () => {
       log: async () => [],
       show: async () => [],
       readBlob: async () => null,
+      listRemotes: async () => [],
+      addRemote: async () => {},
+      removeRemote: async () => {},
     }
 
     const store = createGitStore('slow', slowBackend)
@@ -369,6 +375,9 @@ describe('git store (mock backend)', () => {
       log: async () => [],
       show: async () => [],
       readBlob: async () => null,
+      listRemotes: async () => [],
+      addRemote: async () => {},
+      removeRemote: async () => {},
     }
 
     const store = createGitStore('race', racyBackend)
@@ -458,6 +467,9 @@ describe('git store (mock backend)', () => {
       log: async () => [],
       show: async () => [],
       readBlob: async () => null,
+      listRemotes: async () => [],
+      addRemote: async () => {},
+      removeRemote: async () => {},
     }
 
     const store = createGitStore('coalesce', slowBackend)
@@ -516,6 +528,9 @@ describe('git store (mock backend)', () => {
         log: async () => [],
         show: async () => [],
         readBlob: async () => null,
+      listRemotes: async () => [],
+      addRemote: async () => {},
+      removeRemote: async () => {},
       }
 
       const store = createGitStore('delta-filter', backend)
@@ -632,6 +647,9 @@ describe('git store (mock backend)', () => {
       log: async () => [],
       show: async () => [],
       readBlob: async () => null,
+      listRemotes: async () => [],
+      addRemote: async () => {},
+      removeRemote: async () => {},
     }
     const failingStore = createGitStore('fail-push', failingBackend)
     await failingStore.refresh()
@@ -714,6 +732,9 @@ describe('git store (mock backend)', () => {
       },
       show: async () => [],
       readBlob: async () => null,
+      listRemotes: async () => [],
+      addRemote: async () => {},
+      removeRemote: async () => {},
     }
 
     const customStore = createGitStore('pull-sync', fakeBackend)
@@ -730,7 +751,7 @@ describe('git store (mock backend)', () => {
 
     releasePull()
     expect(await pullPromise).toBe(true)
-    expect(pullSpy).toHaveBeenCalledWith('pull-sync')
+    expect(pullSpy).toHaveBeenCalledWith('pull-sync', undefined)
     expect(customStore.pulling()).toBe(false)
     expect(customStore.mutating()).toBe(false)
     expect(customStore.status()?.behind).toBe(0)
@@ -764,6 +785,41 @@ describe('git store (mock backend)', () => {
     expect(failingPullStore.error()).toContain('merge conflict in conflict.ts')
     expect(statusAfterFail).toBe(2)
     expect(failingPullStore.status()?.entries[0].relPath).toBe('conflict.ts')
+  })
+
+  it('pulls and pushes named remotes and manages remote endpoints', async () => {
+    const store = createGitStore(DEMO_PROJECT, createMockGitBackend())
+    await store.refresh()
+
+    // Seeded demo repo carries one origin endpoint.
+    expect(store.remotesLoading()).toBe(false)
+    await store.loadRemotes()
+    expect(store.remotes().map((r) => r.name)).toEqual(['origin'])
+
+    // Targeted push passes the remote through and clears the ahead count.
+    store.setCommitMessage('feat: demo commit')
+    expect(await store.commit()).toBe(true)
+    expect(store.status()?.ahead).toBe(1)
+    expect(await store.push('origin')).toBe(true)
+    expect(store.status()?.ahead).toBe(0)
+
+    // Pull from a named remote works without tracking config and, like real
+    // `git pull <remote> <branch>`, does not set the upstream.
+    expect(await store.checkoutBranch('feat/named-remote', true)).toBe(true)
+    expect(await store.pull('origin')).toBe(true)
+    expect(store.status()?.upstream).toBeNull()
+
+    // Unknown remotes fail with the backend message.
+    expect(await store.push('missing')).toBe(false)
+    expect(store.error()).toContain("remote 'missing' does not exist")
+
+    // Adding and removing endpoints refreshes the list; duplicates reject.
+    expect(await store.addRemote('gitee', 'https://gitee.com/lite-ide/demo.git')).toBe(true)
+    expect(store.remotes().map((r) => r.name)).toEqual(['origin', 'gitee'])
+    expect(await store.addRemote('gitee', 'https://other.example.com/x.git')).toBe(false)
+    expect(store.error()).toContain('already exists')
+    expect(await store.removeRemote('gitee')).toBe(true)
+    expect(store.remotes().map((r) => r.name)).toEqual(['origin'])
   })
 
   it('lists preset stashes for the demo repository', async () => {
@@ -890,6 +946,9 @@ describe('git store (mock backend)', () => {
       log: async () => [],
       show: async () => [],
       readBlob: async () => null,
+      listRemotes: async () => [],
+      addRemote: async () => {},
+      removeRemote: async () => {},
     }
 
     const store = createGitStore('stash-project', fakeBackend)
@@ -1006,6 +1065,9 @@ describe('git store history pagination', () => {
       },
       show: async () => [],
       readBlob: async () => null,
+      listRemotes: async () => [],
+      addRemote: async () => {},
+      removeRemote: async () => {},
     }
   }
 

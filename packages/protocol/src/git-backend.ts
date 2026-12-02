@@ -9,6 +9,7 @@ import type {
   GitDiffFile,
   GitDiffOptions,
   GitLogOptions,
+  GitRemoteInfo,
   GitStatus,
   GitStashEntry,
 } from './types'
@@ -46,12 +47,24 @@ export function createTauriGitBackend(): GitBackend {
       return invoke<GitCommitResult>('git_commit', { projectId, message })
     },
 
-    async pull(projectId: string): Promise<void> {
-      await invoke<void>('git_pull', { projectId })
+    async pull(projectId: string, remote?: string): Promise<void> {
+      await invoke<void>('git_pull', { projectId, remote: remote ?? null })
     },
 
-    async push(projectId: string): Promise<void> {
-      await invoke<void>('git_push', { projectId })
+    async push(projectId: string, remote?: string): Promise<void> {
+      await invoke<void>('git_push', { projectId, remote: remote ?? null })
+    },
+
+    async listRemotes(projectId: string): Promise<GitRemoteInfo[]> {
+      return invoke<GitRemoteInfo[]>('git_remotes', { projectId })
+    },
+
+    async addRemote(projectId: string, name: string, url: string): Promise<void> {
+      await invoke<void>('git_remote_add', { projectId, name, url })
+    },
+
+    async removeRemote(projectId: string, name: string): Promise<void> {
+      await invoke<void>('git_remote_remove', { projectId, name })
     },
 
     async diff(projectId: string, options: GitDiffOptions): Promise<GitDiffFile[]> {
@@ -171,6 +184,8 @@ interface MockGitRepoState {
   repo: boolean
   branch: string
   upstream: string
+  /** Remote name -> fetch URL, mirroring `git remote -v` fetch entries. */
+  remotes: Map<string, string>
   branches: GitBranchInfo[]
   /** Staged entries: relPath -> status letter in the index column. */
   staged: Map<string, string>
@@ -399,6 +414,7 @@ const MOCK_REPO_INITIAL: Record<string, Partial<MockGitRepoState>> = {
     repo: true,
     branch: 'main',
     upstream: 'origin/main',
+    remotes: new Map([['origin', 'https://github.com/lite-ide/demo.git']]),
     branches: [
       { name: 'main', current: true, remote: false, upstream: 'origin/main' },
       { name: 'feat/demo', current: false, remote: false, upstream: null },
@@ -454,6 +470,7 @@ function defaultMockState(): MockGitRepoState {
     repo: false,
     branch: 'main',
     upstream: '',
+    remotes: new Map(),
     branches: [],
     staged: new Map(),
     unstaged: new Map(),
@@ -524,6 +541,7 @@ export function createMockGitBackend(): GitBackend {
       state.stagedDiffs = new Map(MOCK_REPO_INITIAL[projectId]?.stagedDiffs ?? [])
       state.unstagedDiffs = new Map(MOCK_REPO_INITIAL[projectId]?.unstagedDiffs ?? [])
       state.branches = (MOCK_REPO_INITIAL[projectId]?.branches ?? []).map((b) => ({ ...b }))
+      state.remotes = new Map(MOCK_REPO_INITIAL[projectId]?.remotes ?? [])
       state.stashes = (MOCK_REPO_INITIAL[projectId]?.stashes ?? []).map((stash) => ({
         message: stash.message,
         date: stash.date,
@@ -714,20 +732,49 @@ export function createMockGitBackend(): GitBackend {
       return { sha }
     },
 
-    async pull(projectId: string): Promise<void> {
+    async pull(projectId: string, remote?: string): Promise<void> {
       const state = getState(projectId)
       if (!state.repo) throw new Error('not a git repository')
       if (!state.branch) throw new Error('HEAD is detached')
-      if (!state.upstream) {
+      if (remote !== undefined) {
+        // Mirrors `git pull <remote> <branch>`: works without tracking config
+        // but, unlike push -u, does not set the upstream.
+        if (!state.remotes.has(remote)) {
+          throw new Error(`remote '${remote}' does not exist`)
+        }
+      } else if (!state.upstream) {
         throw new Error('There is no tracking information for the current branch.')
       }
       state.behindCount = 0
     },
 
-    async push(projectId: string): Promise<void> {
+    async push(projectId: string, remote?: string): Promise<void> {
       const state = getState(projectId)
       if (!state.repo) throw new Error('not a git repository')
       if (!state.branch) throw new Error('HEAD is detached')
+      if (remote !== undefined && !state.remotes.has(remote)) {
+        throw new Error(`remote '${remote}' does not exist`)
+      }
+      if (remote !== undefined) {
+        // Mirrors `git push -u <remote> <branch>`: always re-points upstream
+        // at the named remote, even when the branch tracked another one.
+        const remoteName = `${remote}/${state.branch}`
+        state.upstream = remoteName
+        const localBranch = state.branches.find((b) => !b.remote && b.name === state.branch)
+        if (localBranch) {
+          localBranch.upstream = remoteName
+        }
+        if (!state.branches.some((b) => b.remote && b.name === remoteName)) {
+          state.branches.push({
+            name: remoteName,
+            current: false,
+            remote: true,
+            upstream: null,
+          })
+        }
+        state.commitCount = 0
+        return
+      }
       if (!state.upstream) {
         const remoteName = `origin/${state.branch}`
         state.upstream = remoteName
@@ -745,6 +792,35 @@ export function createMockGitBackend(): GitBackend {
         }
       }
       state.commitCount = 0
+    },
+
+    async listRemotes(projectId: string): Promise<GitRemoteInfo[]> {
+      const state = getState(projectId)
+      if (!state.repo) return []
+      return [...state.remotes].map(([name, url]) => ({ name, url }))
+    },
+
+    async addRemote(projectId: string, name: string, url: string): Promise<void> {
+      const state = getState(projectId)
+      if (!state.repo) throw new Error('not a git repository')
+      const trimmedName = name.trim()
+      const trimmedUrl = url.trim()
+      if (!trimmedName || /\s/.test(trimmedName)) {
+        throw new Error('remote name must be non-empty without whitespace')
+      }
+      if (!trimmedUrl) throw new Error('remote URL must not be empty')
+      if (state.remotes.has(trimmedName)) {
+        throw new Error(`remote ${trimmedName} already exists`)
+      }
+      state.remotes.set(trimmedName, trimmedUrl)
+    },
+
+    async removeRemote(projectId: string, name: string): Promise<void> {
+      const state = getState(projectId)
+      if (!state.repo) throw new Error('not a git repository')
+      if (!state.remotes.delete(name)) {
+        throw new Error(`remote '${name}' does not exist`)
+      }
     },
 
     async diff(projectId: string, options: GitDiffOptions): Promise<GitDiffFile[]> {

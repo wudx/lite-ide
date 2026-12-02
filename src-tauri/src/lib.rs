@@ -204,18 +204,50 @@ async fn git_commit(
 async fn git_pull(
     manager: State<'_, Arc<ProjectManager>>,
     project_id: String,
+    remote: Option<String>,
 ) -> Result<(), AppError> {
     let root = manager.get_canonical_root(&project_id)?;
-    git::pull(&root).await
+    git::pull(&root, remote.as_deref()).await
 }
 
 #[tauri::command]
 async fn git_push(
     manager: State<'_, Arc<ProjectManager>>,
     project_id: String,
+    remote: Option<String>,
 ) -> Result<(), AppError> {
     let root = manager.get_canonical_root(&project_id)?;
-    git::push(&root).await
+    git::push(&root, remote.as_deref()).await
+}
+
+#[tauri::command]
+async fn git_remotes(
+    manager: State<'_, Arc<ProjectManager>>,
+    project_id: String,
+) -> Result<Vec<git::GitRemoteInfo>, AppError> {
+    let root = manager.get_canonical_root(&project_id)?;
+    git::remotes(&root).await
+}
+
+#[tauri::command]
+async fn git_remote_add(
+    manager: State<'_, Arc<ProjectManager>>,
+    project_id: String,
+    name: String,
+    url: String,
+) -> Result<(), AppError> {
+    let root = manager.get_canonical_root(&project_id)?;
+    git::add_remote(&root, &name, &url).await
+}
+
+#[tauri::command]
+async fn git_remote_remove(
+    manager: State<'_, Arc<ProjectManager>>,
+    project_id: String,
+    name: String,
+) -> Result<(), AppError> {
+    let root = manager.get_canonical_root(&project_id)?;
+    git::remove_remote(&root, &name).await
 }
 
 #[tauri::command]
@@ -531,6 +563,9 @@ pub fn run() {
             git_commit,
             git_pull,
             git_push,
+            git_remotes,
+            git_remote_add,
+            git_remote_remove,
             git_diff,
             git_diff_empty_reason,
             git_branches,

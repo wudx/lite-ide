@@ -5,6 +5,7 @@ import {
   type GitBranchInfo,
   type GitCommitInfo,
   type GitFileStatus,
+  type GitRemoteInfo,
   type GitStashEntry,
   type GitStatus,
 } from '@lite-ide/protocol'
@@ -60,6 +61,9 @@ export interface GitStore {
   readonly mutating: Accessor<boolean>
   readonly branches: Accessor<GitBranchInfo[]>
   readonly branchesLoading: Accessor<boolean>
+  /** Configured remotes (name + fetch URL), loaded on demand. */
+  readonly remotes: Accessor<GitRemoteInfo[]>
+  readonly remotesLoading: Accessor<boolean>
   /** The project's stash stack, newest entry first. */
   readonly stashes: Accessor<GitStashEntry[]>
   readonly stashesLoading: Accessor<boolean>
@@ -84,6 +88,12 @@ export interface GitStore {
   refresh(): Promise<void>
   ensureLoaded(): Promise<void>
   loadBranches(): Promise<void>
+  /** Fetches configured remotes; called when the remote popover opens. */
+  loadRemotes(): Promise<void>
+  /** Registers a remote; resolves false (with `error` set) when rejected. */
+  addRemote(name: string, url: string): Promise<boolean>
+  /** Deletes a remote; resolves false (with `error` set) when rejected. */
+  removeRemote(name: string): Promise<boolean>
   /** Fetches the stash stack; called when the panel opens and after stash writes. */
   loadStashes(): Promise<void>
   /** Loads the first history page unless one is already in memory. */
@@ -128,9 +138,9 @@ export interface GitStore {
   /** Resolves false (with `error` set) when the commit was rejected. */
   commit(): Promise<boolean>
   /** Resolves false (with `error` set) when the pull failed. */
-  pull(): Promise<boolean>
+  pull(remote?: string): Promise<boolean>
   /** Resolves false (with `error` set) when the push failed. */
-  push(): Promise<boolean>
+  push(remote?: string): Promise<boolean>
   /** Cancels pending debounced refreshes; called when the project scope closes. */
   dispose(): void
 }
@@ -249,6 +259,8 @@ export function createGitStore(
   const mutating = () => pendingWrites() > 0
   const [branches, setBranches] = createSignal<GitBranchInfo[]>([])
   const [branchesLoading, setBranchesLoading] = createSignal(false)
+  const [remotes, setRemotes] = createSignal<GitRemoteInfo[]>([])
+  const [remotesLoading, setRemotesLoading] = createSignal(false)
   const [stashes, setStashes] = createSignal<GitStashEntry[]>([])
   const [stashesLoading, setStashesLoading] = createSignal(false)
   const [commits, setCommits] = createSignal<GitCommitInfo[]>([])
@@ -260,6 +272,7 @@ export function createGitStore(
 
   let requestSeq = 0
   let branchRequestSeq = 0
+  let remoteRequestSeq = 0
   let stashRequestSeq = 0
   let commitsRequestSeq = 0
   let commitsLoaded = false
@@ -373,6 +386,33 @@ export function createGitStore(
 
   async function loadBranches(): Promise<void> {
     await fetchBranches(true)
+  }
+
+  async function fetchRemotes(syncError: boolean): Promise<string | null> {
+    const seq = ++remoteRequestSeq
+    setRemotesLoading(true)
+    try {
+      const next = await backend.listRemotes(projectId)
+      if (seq !== remoteRequestSeq) return null
+      batch(() => {
+        setRemotes(next)
+        if (syncError) setError(null)
+      })
+      return null
+    } catch (err) {
+      const message = formatErrorMessage(err)
+      if (seq !== remoteRequestSeq) return null
+      if (syncError) setError(message)
+      return message
+    } finally {
+      if (seq === remoteRequestSeq) {
+        setRemotesLoading(false)
+      }
+    }
+  }
+
+  async function loadRemotes(): Promise<void> {
+    await fetchRemotes(true)
   }
 
   async function fetchStashes(syncError: boolean): Promise<string | null> {
@@ -526,6 +566,8 @@ export function createGitStore(
     mutating,
     branches,
     branchesLoading,
+    remotes,
+    remotesLoading,
     stashes,
     stashesLoading,
     commits,
@@ -548,6 +590,8 @@ export function createGitStore(
     ensureLoaded,
 
     loadBranches,
+
+    loadRemotes,
 
     loadStashes,
 
@@ -860,15 +904,41 @@ export function createGitStore(
       }
     },
 
-    pull(): Promise<boolean> {
-      return runRemoteAction(setPulling, () => backend.pull(projectId), {
+    pull(remote?: string): Promise<boolean> {
+      return runRemoteAction(setPulling, () => backend.pull(projectId, remote), {
         reloadBranches: true,
         reloadCommits: true,
       })
     },
 
-    push(): Promise<boolean> {
-      return runRemoteAction(setPushing, () => backend.push(projectId))
+    push(remote?: string): Promise<boolean> {
+      return runRemoteAction(setPushing, () => backend.push(projectId, remote))
+    },
+
+    addRemote(name: string, url: string): Promise<boolean> {
+      return enqueueWrite(async () => {
+        try {
+          await backend.addRemote(projectId, name, url)
+          await fetchRemotes(false)
+          return true
+        } catch (err) {
+          setError(formatErrorMessage(err))
+          return false
+        }
+      })
+    },
+
+    removeRemote(name: string): Promise<boolean> {
+      return enqueueWrite(async () => {
+        try {
+          await backend.removeRemote(projectId, name)
+          await fetchRemotes(false)
+          return true
+        } catch (err) {
+          setError(formatErrorMessage(err))
+          return false
+        }
+      })
     },
 
     dispose() {

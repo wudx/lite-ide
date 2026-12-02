@@ -619,18 +619,36 @@ pub async fn read_blob(
     Ok(Some(base64::engine::general_purpose::STANDARD.encode(&output.stdout)))
 }
 
-pub async fn pull(canonical_root: &Path) -> Result<(), AppError> {
+pub async fn pull(canonical_root: &Path, remote: Option<&str>) -> Result<(), AppError> {
     if !is_repo_root(canonical_root).await? {
         return Err(AppError::Git("not a git repository".into()));
     }
-    run_git(canonical_root, &["pull"]).await?;
+    match remote {
+        // Explicit remote: pull that remote's copy of the current branch,
+        // which works without any upstream tracking configuration.
+        Some(name) => {
+            let branch = current_branch(canonical_root).await?;
+            run_git(canonical_root, &["pull", name, &branch]).await?;
+        }
+        None => {
+            run_git(canonical_root, &["pull"]).await?;
+        }
+    }
     Ok(())
 }
 
-pub async fn push(canonical_root: &Path) -> Result<(), AppError> {
+pub async fn push(canonical_root: &Path, remote: Option<&str>) -> Result<(), AppError> {
     if !is_repo_root(canonical_root).await? {
         return Err(AppError::Git("not a git repository".into()));
     }
+    // Explicit remote: always push that remote's copy of the current branch
+    // (`-u` re-points upstream when the branch tracked another remote).
+    if let Some(name) = remote {
+        let branch = current_branch(canonical_root).await?;
+        run_git(canonical_root, &["push", "-u", name, &branch]).await?;
+        return Ok(());
+    }
+
     let has_upstream = run_git(
         canonical_root,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
@@ -642,32 +660,113 @@ pub async fn push(canonical_root: &Path) -> Result<(), AppError> {
         return Ok(());
     }
 
-    if let Ok(branch_raw) = run_git(canonical_root, &["symbolic-ref", "--short", "-q", "HEAD"]).await
-    {
-        let branch = branch_raw.trim();
-        if !branch.is_empty() {
-            let remotes_raw = run_git(canonical_root, &["remote"]).await?;
-            let remotes: Vec<&str> = remotes_raw
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            let target_remote = if remotes.contains(&"origin") {
-                Some("origin")
-            } else if remotes.len() == 1 {
-                Some(remotes[0])
-            } else {
-                None
-            };
-            if let Some(remote) = target_remote {
-                run_git(canonical_root, &["push", "-u", remote, branch]).await?;
-                return Ok(());
-            }
+    if let Some(branch) = current_branch_opt(canonical_root).await {
+        let remotes_raw = run_git(canonical_root, &["remote"]).await?;
+        let remotes: Vec<&str> = remotes_raw
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let target_remote = if remotes.contains(&"origin") {
+            Some("origin")
+        } else if remotes.len() == 1 {
+            Some(remotes[0])
+        } else {
+            None
+        };
+        if let Some(remote) = target_remote {
+            run_git(canonical_root, &["push", "-u", remote, &branch]).await?;
+            return Ok(());
         }
     }
 
     run_git(canonical_root, &["push"]).await?;
     Ok(())
+}
+
+/// One entry of `git remote -v`: the remote's name and fetch URL.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRemoteInfo {
+    pub name: String,
+    pub url: String,
+}
+
+/// Lists configured remotes with their fetch URLs; empty outside a repo.
+pub async fn remotes(canonical_root: &Path) -> Result<Vec<GitRemoteInfo>, AppError> {
+    if !is_repo_root(canonical_root).await? {
+        return Ok(Vec::new());
+    }
+    let stdout = run_git(canonical_root, &["remote", "-v"]).await?;
+    let mut list: Vec<GitRemoteInfo> = Vec::new();
+    // `remote -v` prints two rows per remote (fetch then push); keep the
+    // first (fetch) row of each remote in listing order.
+    for line in stdout.lines() {
+        let Some((name, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some((url, direction)) = rest.rsplit_once(' ') else {
+            continue;
+        };
+        if direction != "(fetch)" || list.iter().any(|r| r.name == name) {
+            continue;
+        }
+        list.push(GitRemoteInfo {
+            name: name.to_string(),
+            url: url.to_string(),
+        });
+    }
+    Ok(list)
+}
+
+/// Registers a new remote (`git remote add <name> <url>`).
+pub async fn add_remote(canonical_root: &Path, name: &str, url: &str) -> Result<(), AppError> {
+    if !is_repo_root(canonical_root).await? {
+        return Err(AppError::Git("not a git repository".into()));
+    }
+    if name.is_empty() || name.chars().any(char::is_whitespace) {
+        return Err(AppError::Git(
+            "remote name must not be empty or contain spaces".into(),
+        ));
+    }
+    // Leading dashes would be parsed as git options rather than values.
+    if name.starts_with('-') || url.starts_with('-') {
+        return Err(AppError::Git("remote name and URL must not start with '-'".into()));
+    }
+    if url.is_empty() {
+        return Err(AppError::Git("remote URL must not be empty".into()));
+    }
+    run_git(canonical_root, &["remote", "add", name, url]).await?;
+    Ok(())
+}
+
+/// Deletes a remote (`git remote remove <name>`).
+pub async fn remove_remote(canonical_root: &Path, name: &str) -> Result<(), AppError> {
+    if !is_repo_root(canonical_root).await? {
+        return Err(AppError::Git("not a git repository".into()));
+    }
+    run_git(canonical_root, &["remote", "remove", name]).await?;
+    Ok(())
+}
+
+/// Current branch short name; errors on a detached HEAD.
+async fn current_branch(canonical_root: &Path) -> Result<String, AppError> {
+    current_branch_opt(canonical_root)
+        .await
+        .ok_or_else(|| AppError::Git("HEAD is detached".into()))
+}
+
+/// Current branch short name; `None` on a detached HEAD.
+async fn current_branch_opt(canonical_root: &Path) -> Option<String> {
+    let branch_raw = run_git(canonical_root, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .await
+        .ok()?;
+    let branch = branch_raw.trim();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch.to_string())
+    }
 }
 
 pub async fn branches(canonical_root: &Path) -> Result<Vec<GitBranchInfo>, AppError> {
@@ -2065,8 +2164,8 @@ mod repo_tests {
         assert!(diff(&root, false, &[]).await.unwrap().is_empty());
         assert_eq!(st.branch, None);
         assert!(st.entries.is_empty());
-        assert!(pull(&root).await.is_err());
-        assert!(push(&root).await.is_err());
+        assert!(pull(&root, None).await.is_err());
+        assert!(push(&root, None).await.is_err());
     }
 
     #[tokio::test]
@@ -2085,7 +2184,7 @@ mod repo_tests {
         std::fs::write(peer_root.join("a.txt"), "one").unwrap();
         git_ok(&peer_root, &["add", "--", "a.txt"]).await;
         commit(&peer_root, "init").await.unwrap();
-        push(&peer_root).await.unwrap();
+        push(&peer_root, None).await.unwrap();
 
         let local_dir = tempdir().unwrap();
         let local_root = std::fs::canonicalize(local_dir.path()).unwrap();
@@ -2101,9 +2200,9 @@ mod repo_tests {
         std::fs::write(peer_root.join("a.txt"), "from-remote").unwrap();
         git_ok(&peer_root, &["add", "--", "a.txt"]).await;
         commit(&peer_root, "remote update").await.unwrap();
-        push(&peer_root).await.unwrap();
+        push(&peer_root, None).await.unwrap();
 
-        pull(&local_root).await.unwrap();
+        pull(&local_root, None).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(local_root.join("a.txt")).unwrap(),
             "from-remote"
@@ -2132,7 +2231,7 @@ mod repo_tests {
         commit(&local_root, "init").await.unwrap();
 
         // First push without upstream auto-sets origin/main.
-        push(&local_root).await.unwrap();
+        push(&local_root, None).await.unwrap();
         let st = status(&local_root).await.unwrap();
         assert_eq!(st.upstream.as_deref(), Some("origin/main"));
         assert_eq!(st.ahead, 0);
@@ -2143,8 +2242,161 @@ mod repo_tests {
         commit(&local_root, "second").await.unwrap();
         assert_eq!(status(&local_root).await.unwrap().ahead, 1);
 
-        push(&local_root).await.unwrap();
+        push(&local_root, None).await.unwrap();
         assert_eq!(status(&local_root).await.unwrap().ahead, 0);
+    }
+
+    #[tokio::test]
+    async fn remotes_list_add_and_remove_roundtrip() {
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        git_ok(&root, &["init", "-q", "-b", "main"]).await;
+        git_ok(&root, &["config", "user.email", "test@example.com"]).await;
+        git_ok(&root, &["config", "user.name", "Test"]).await;
+        std::fs::write(root.join("a.txt"), "one").unwrap();
+        git_ok(&root, &["add", "--", "a.txt"]).await;
+        commit(&root, "init").await.unwrap();
+
+        assert!(remotes(&root).await.unwrap().is_empty());
+
+        let other_dir = tempdir().unwrap();
+        let other_url = other_dir.path().to_string_lossy().into_owned();
+        add_remote(&root, "origin", "https://example.com/repo.git")
+            .await
+            .unwrap();
+        add_remote(&root, "gitee", &other_url).await.unwrap();
+
+        let list = remotes(&root).await.unwrap();
+        // `git remote -v` lists remotes alphabetically, not insertion order.
+        assert_eq!(
+            list,
+            vec![
+                GitRemoteInfo {
+                    name: "gitee".into(),
+                    url: other_url.clone(),
+                },
+                GitRemoteInfo {
+                    name: "origin".into(),
+                    url: "https://example.com/repo.git".into()
+                },
+            ]
+        );
+
+        // Duplicate names and invalid input are rejected by git / validation.
+        assert!(add_remote(&root, "origin", "https://other.example.com").await.is_err());
+        assert!(add_remote(&root, "with space", "https://example.com").await.is_err());
+        assert!(add_remote(&root, "empty-url", "").await.is_err());
+        assert!(add_remote(&root, "-flag", "https://example.com").await.is_err());
+        assert!(add_remote(&root, "ok-name", "-url-flag").await.is_err());
+
+        remove_remote(&root, "origin").await.unwrap();
+        let list = remotes(&root).await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "gitee");
+
+        // Removing an unknown remote surfaces git's error.
+        assert!(remove_remote(&root, "origin").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pulls_from_named_remote_without_upstream() {
+        let origin_dir = tempdir().unwrap();
+        let origin_url = origin_dir.path().to_string_lossy().into_owned();
+        git_ok(
+            &std::fs::canonicalize(origin_dir.path()).unwrap(),
+            &["init", "-q", "--bare", "-b", "main"],
+        )
+        .await;
+
+        let backup_dir = tempdir().unwrap();
+        let backup_root = std::fs::canonicalize(backup_dir.path()).unwrap();
+        git_ok(&backup_root, &["init", "-q", "--bare", "-b", "main"]).await;
+        let backup_url = backup_dir.path().to_string_lossy().into_owned();
+
+        // Peer publishes commits to the "backup" remote only.
+        let peer_dir = tempdir().unwrap();
+        let peer_root = std::fs::canonicalize(peer_dir.path()).unwrap();
+        git_ok(&peer_root, &["init", "-q", "-b", "main"]).await;
+        git_ok(&peer_root, &["config", "user.email", "peer@example.com"]).await;
+        git_ok(&peer_root, &["config", "user.name", "Peer"]).await;
+        git_ok(&peer_root, &["remote", "add", "backup", &backup_url]).await;
+        std::fs::write(peer_root.join("a.txt"), "from-backup").unwrap();
+        git_ok(&peer_root, &["add", "--", "a.txt"]).await;
+        commit(&peer_root, "backup update").await.unwrap();
+        push(&peer_root, Some("backup")).await.unwrap();
+
+        // Local clones origin (empty) and has no upstream configured.
+        let local_dir = tempdir().unwrap();
+        let local_root = std::fs::canonicalize(local_dir.path()).unwrap();
+        git_ok(&local_root, &["clone", "-q", &origin_url, "."]).await;
+        git_ok(&local_root, &["config", "user.email", "local@example.com"]).await;
+        git_ok(&local_root, &["config", "user.name", "Local"]).await;
+        git_ok(&local_root, &["remote", "add", "backup", &backup_url]).await;
+
+        // Plain pull would fail without tracking info; the named pull works.
+        assert!(pull(&local_root, None).await.is_err());
+        pull(&local_root, Some("backup")).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(local_root.join("a.txt")).unwrap(),
+            "from-backup"
+        );
+        assert_eq!(
+            log(&local_root, 10, 0).await.unwrap()[0].subject,
+            "backup update"
+        );
+
+        // Pulling from a remote that does not exist errors out.
+        assert!(pull(&local_root, Some("missing")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pushes_to_named_remote_and_sets_upstream() {
+        let origin_dir = tempdir().unwrap();
+        let origin_url = origin_dir.path().to_string_lossy().into_owned();
+        git_ok(
+            &std::fs::canonicalize(origin_dir.path()).unwrap(),
+            &["init", "-q", "--bare", "-b", "main"],
+        )
+        .await;
+
+        let gitee_dir = tempdir().unwrap();
+        let gitee_root = std::fs::canonicalize(gitee_dir.path()).unwrap();
+        git_ok(&gitee_root, &["init", "-q", "--bare", "-b", "main"]).await;
+        let gitee_url = gitee_dir.path().to_string_lossy().into_owned();
+
+        let local_dir = tempdir().unwrap();
+        let local_root = std::fs::canonicalize(local_dir.path()).unwrap();
+        git_ok(&local_root, &["clone", "-q", &origin_url, "."]).await;
+        git_ok(&local_root, &["config", "user.email", "local@example.com"]).await;
+        git_ok(&local_root, &["config", "user.name", "Local"]).await;
+        git_ok(&local_root, &["remote", "add", "gitee", &gitee_url]).await;
+        std::fs::write(local_root.join("a.txt"), "one").unwrap();
+        git_ok(&local_root, &["add", "--", "a.txt"]).await;
+        commit(&local_root, "targeted push").await.unwrap();
+
+        // Push targets gitee explicitly; the clone's origin upstream is
+        // re-pointed at gitee/main by `-u`.
+        push(&local_root, Some("gitee")).await.unwrap();
+        let st = status(&local_root).await.unwrap();
+        assert_eq!(st.upstream.as_deref(), Some("gitee/main"));
+        assert_eq!(st.ahead, 0);
+
+        // The named remote holds the pushed commit (`log` helper requires a
+        // work tree, so read the bare repo via run_git directly); origin stays
+        // empty because the push targeted gitee.
+        let gitee_head = run_git(&gitee_root, &["log", "-1", "--format=%s"])
+            .await
+            .unwrap();
+        assert_eq!(gitee_head.trim(), "targeted push");
+        assert!(run_git(
+            &std::fs::canonicalize(origin_dir.path()).unwrap(),
+            &["rev-parse", "--verify", "HEAD"]
+        )
+        .await
+        .is_err());
+
+        // Pushing to an unknown remote errors instead of falling back.
+        assert!(push(&local_root, Some("missing")).await.is_err());
     }
 
     #[tokio::test]

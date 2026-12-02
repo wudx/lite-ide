@@ -220,6 +220,14 @@ export interface GitBranchInfo {
   worktreePath?: string | null
 }
 
+/** One configured git remote, e.g. `origin` pointing at its fetch URL. */
+export interface GitRemoteInfo {
+  /** Remote name, e.g. `origin`. */
+  name: string
+  /** Fetch URL of the remote (https:// or git@ ssh form). */
+  url: string
+}
+
 /** One entry from `git stash list`; `index` 0 is the newest entry. */
 export interface GitStashEntry {
   index: number
@@ -272,8 +280,23 @@ export interface GitBackend {
     trackedPaths: string[],
   ): Promise<void>
   commit(projectId: string, message: string): Promise<GitCommitResult>
-  pull(projectId: string): Promise<void>
-  push(projectId: string): Promise<void>
+  /**
+   * Pulls the current branch from its upstream. With `remote`, pulls that
+   * remote's copy of the current branch instead (`git pull <remote> <branch>`).
+   */
+  pull(projectId: string, remote?: string): Promise<void>
+  /**
+   * Pushes the current branch to its upstream. With `remote`, pushes to that
+   * remote (`git push -u <remote> <branch>`), setting it as upstream when the
+   * branch has none.
+   */
+  push(projectId: string, remote?: string): Promise<void>
+  /** Configured remotes (name + fetch URL); empty outside a repository. */
+  listRemotes(projectId: string): Promise<GitRemoteInfo[]>
+  /** Registers a new remote (`git remote add <name> <url>`). */
+  addRemote(projectId: string, name: string, url: string): Promise<void>
+  /** Deletes a remote (`git remote remove <name>`). */
+  removeRemote(projectId: string, name: string): Promise<void>
   /** Unified per-file patches for staged or worktree changes (empty when clean). */
   diff(projectId: string, options: GitDiffOptions): Promise<GitDiffFile[]>
   /**

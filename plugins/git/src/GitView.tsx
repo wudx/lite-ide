@@ -632,11 +632,19 @@ export const GitView: Component<{ scope: ProjectScope }> = (props) => {
   const [selectionAnchor, setSelectionAnchor] = createSignal<string | null>(null)
   // Right-click context menu position (viewport coordinates); null = closed.
   const [ctxMenu, setCtxMenu] = createSignal<{ x: number; y: number } | null>(null)
+  const [remoteMenuOpen, setRemoteMenuOpen] = createSignal(false)
+  const [remoteAddOpen, setRemoteAddOpen] = createSignal(false)
+  const [remoteName, setRemoteName] = createSignal('')
+  const [remoteUrl, setRemoteUrl] = createSignal('')
+  // Two-click confirm for deleting a remote; null = none armed.
+  const [remoteDeleteArmed, setRemoteDeleteArmed] = createSignal<string | null>(null)
   let branchBtnRef: HTMLButtonElement | undefined
   let branchPopoverRef: HTMLDivElement | undefined
   let branchListRef: HTMLDivElement | undefined
   let branchInputRef: HTMLInputElement | undefined
   let ctxMenuRef: HTMLDivElement | undefined
+  let remoteBtnRef: HTMLButtonElement | undefined
+  let remotePopoverRef: HTMLDivElement | undefined
 
   const BRANCH_LISTBOX_ID = 'git-branch-listbox'
   const branchOptionId = (index: number) => `git-branch-option-${index}`
@@ -657,6 +665,19 @@ export const GitView: Component<{ scope: ProjectScope }> = (props) => {
         return
       }
       setBranchMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    onCleanup(() => document.removeEventListener('pointerdown', onPointerDown))
+  })
+
+  createEffect(() => {
+    if (!remoteMenuOpen()) return
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null
+      if (target && (remotePopoverRef?.contains(target) || remoteBtnRef?.contains(target))) {
+        return
+      }
+      closeRemoteMenu()
     }
     document.addEventListener('pointerdown', onPointerDown)
     onCleanup(() => document.removeEventListener('pointerdown', onPointerDown))
@@ -732,6 +753,57 @@ export const GitView: Component<{ scope: ProjectScope }> = (props) => {
     } else {
       openBranchMenu()
     }
+  }
+
+  const canAddRemote = () =>
+    remoteName().trim() !== '' && !/\s/.test(remoteName().trim()) && remoteUrl().trim() !== ''
+
+  function openRemoteMenu() {
+    setRemoteAddOpen(false)
+    setRemoteName('')
+    setRemoteUrl('')
+    setRemoteDeleteArmed(null)
+    setRemoteMenuOpen(true)
+    void store.loadRemotes()
+  }
+
+  function toggleRemoteMenu() {
+    if (remoteMenuOpen()) {
+      closeRemoteMenu()
+    } else {
+      openRemoteMenu()
+    }
+  }
+
+  function closeRemoteMenu() {
+    setRemoteMenuOpen(false)
+    setRemoteAddOpen(false)
+    setRemoteDeleteArmed(null)
+  }
+
+  async function submitRemote() {
+    if (!canAddRemote()) return
+    const ok = await store.addRemote(remoteName().trim(), remoteUrl().trim())
+    if (ok) {
+      setRemoteName('')
+      setRemoteUrl('')
+      setRemoteAddOpen(false)
+    }
+  }
+
+  function pullFromRemote(name: string) {
+    closeRemoteMenu()
+    void store.pull(name)
+  }
+
+  function pushToRemote(name: string) {
+    closeRemoteMenu()
+    void store.push(name)
+  }
+
+  function removeRemote(name: string) {
+    setRemoteDeleteArmed(null)
+    void store.removeRemote(name)
   }
 
   async function selectBranchItem(item: BranchPickerItem) {
@@ -1260,6 +1332,23 @@ export const GitView: Component<{ scope: ProjectScope }> = (props) => {
             </button>
             <button
               type="button"
+              data-testid="git-remote-menu-button"
+              aria-label={i18n.t('git.remote.title')}
+              title={i18n.t('git.remote.title')}
+              aria-haspopup="dialog"
+              aria-expanded={remoteMenuOpen()}
+              disabled={!repo()}
+              class={`p-1.5 rounded-lg transition-all duration-150 active:scale-95 disabled:opacity-40 disabled:pointer-events-none ${
+                remoteMenuOpen()
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                  : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+              }`}
+              onClick={toggleRemoteMenu}
+            >
+              <Globe class="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
               data-testid="git-pull-button"
               aria-label={i18n.t('git.pull')}
               title={i18n.t('git.pull')}
@@ -1467,6 +1556,206 @@ export const GitView: Component<{ scope: ProjectScope }> = (props) => {
                 </Show>
               </Show>
             </div>
+          </div>
+        </Show>
+
+        {/* Remote endpoints popover */}
+        <Show when={repo() && remoteMenuOpen()}>
+          <div
+            ref={remotePopoverRef}
+            data-testid="git-remote-popover"
+            role="dialog"
+            aria-label={i18n.t('git.remote.title')}
+            class="absolute right-2 top-[calc(100%-2px)] z-30 w-[300px] max-w-[calc(100%-16px)] rounded-xl bg-[var(--bg-surface)] border border-[var(--border-strong)] shadow-[var(--shadow-popover)] p-1.5 flex flex-col gap-1"
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                e.stopPropagation()
+                closeRemoteMenu()
+              }
+            }}
+          >
+            <div class="px-2 pt-1 pb-0.5 text-[11px] font-semibold text-[var(--text-primary)] leading-normal">
+              {i18n.t('git.remote.title')}
+            </div>
+            <div class="max-h-[220px] overflow-y-auto overflow-x-hidden flex flex-col gap-0.5">
+              <Show
+                when={!store.remotesLoading() || store.remotes().length > 0}
+                fallback={
+                  <div class="flex items-center justify-center gap-1.5 py-3 text-[11px] text-[var(--text-muted)]">
+                    <Loader2 class="w-3 h-3 animate-spin text-[var(--accent)]" />
+                    <span>{i18n.t('git.remote.loading')}</span>
+                  </div>
+                }
+              >
+                <Show
+                  when={store.remotes().length > 0}
+                  fallback={
+                    <div class="px-2 py-3 text-center text-[11px] text-[var(--text-muted)]">
+                      {i18n.t('git.remote.empty')}
+                    </div>
+                  }
+                >
+                  <For each={store.remotes()}>
+                    {(remote) => (
+                      <div
+                        class="w-full rounded-lg flex items-center gap-1 pr-1 transition-colors hover:bg-[var(--bg-hover)]"
+                        data-testid={`git-remote-row-${remote.name}`}
+                      >
+                        <div class="flex-1 min-w-0 px-2 py-1">
+                          <div class="text-[11.5px] text-[var(--text-primary)] font-medium truncate leading-normal">
+                            {remote.name}
+                          </div>
+                          <div
+                            class="text-[10px] text-[var(--text-muted)] font-mono truncate leading-normal"
+                            title={remote.url}
+                          >
+                            {remote.url}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid={`git-remote-pull-${remote.name}`}
+                          aria-label={i18n.t('git.remote.pullFrom', { name: remote.name })}
+                          title={i18n.t('git.remote.pullFrom', { name: remote.name })}
+                          disabled={
+                            store.pulling() ||
+                            store.pushing() ||
+                            store.committing() ||
+                            store.mutating()
+                          }
+                          class="shrink-0 p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-active)] disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                          onClick={() => pullFromRemote(remote.name)}
+                        >
+                          <Download class="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`git-remote-push-${remote.name}`}
+                          aria-label={i18n.t('git.remote.pushTo', { name: remote.name })}
+                          title={i18n.t('git.remote.pushTo', { name: remote.name })}
+                          disabled={
+                            store.pulling() ||
+                            store.pushing() ||
+                            store.committing() ||
+                            store.mutating()
+                          }
+                          class="shrink-0 p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-active)] disabled:opacity-40 disabled:pointer-events-none transition-colors"
+                          onClick={() => pushToRemote(remote.name)}
+                        >
+                          <Upload class="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`git-remote-delete-${remote.name}`}
+                          aria-label={
+                            remoteDeleteArmed() === remote.name
+                              ? i18n.t('git.remote.deleteConfirm', { name: remote.name })
+                              : i18n.t('git.remote.deleteTitle', { name: remote.name })
+                          }
+                          title={
+                            remoteDeleteArmed() === remote.name
+                              ? i18n.t('git.remote.deleteConfirm', { name: remote.name })
+                              : i18n.t('git.remote.deleteTitle', { name: remote.name })
+                          }
+                          class={`shrink-0 p-1 rounded-md transition-colors hover:bg-[var(--bg-active)] disabled:opacity-40 disabled:pointer-events-none ${
+                            remoteDeleteArmed() === remote.name
+                              ? 'text-[var(--danger-text)]'
+                              : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                          }`}
+                          disabled={
+                            store.pulling() ||
+                            store.pushing() ||
+                            store.committing() ||
+                            store.mutating()
+                          }
+                          onClick={() => {
+                            if (remoteDeleteArmed() === remote.name) {
+                              removeRemote(remote.name)
+                            } else {
+                              setRemoteDeleteArmed(remote.name)
+                            }
+                          }}
+                        >
+                          <Trash class="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
+                  </For>
+                </Show>
+              </Show>
+            </div>
+            <Show when={store.error()}>
+              <div
+                data-testid="git-remote-popover-error"
+                class="px-2 py-1 rounded-lg text-[10.5px] text-[var(--danger-text)] bg-[var(--danger-bg)] truncate leading-normal"
+                title={store.error() ?? undefined}
+              >
+                {store.error()}
+              </div>
+            </Show>
+            <Show
+              when={remoteAddOpen()}
+              fallback={
+                <button
+                  type="button"
+                  data-testid="git-remote-add"
+                  class="mt-0.5 w-full rounded-lg border border-dashed border-[var(--border-panel)] bg-transparent px-2 py-1.5 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors flex items-center justify-center gap-1.5"
+                  onClick={() => setRemoteAddOpen(true)}
+                >
+                  <Plus class="w-3 h-3" />
+                  <span>{i18n.t('git.remote.add')}</span>
+                </button>
+              }
+            >
+              <div class="mt-0.5 rounded-lg border border-[var(--border-panel)] bg-[var(--bg-subtle)] p-2 space-y-1.5">
+                <input
+                  data-testid="git-remote-name-input"
+                  type="text"
+                  spellcheck={false}
+                  aria-label={i18n.t('git.remote.namePlaceholder')}
+                  placeholder={i18n.t('git.remote.namePlaceholder')}
+                  value={remoteName()}
+                  onInput={(e) => setRemoteName(e.currentTarget.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && void submitRemote()}
+                  class="w-full h-[26px] px-2 rounded-lg bg-[var(--bg-inset)] border border-[var(--border-subtle)] focus:border-[var(--accent-border)] focus:bg-[var(--bg-inset-focus)] outline-none text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] leading-normal"
+                />
+                <input
+                  data-testid="git-remote-url-input"
+                  type="text"
+                  spellcheck={false}
+                  aria-label={i18n.t('git.remote.urlPlaceholder')}
+                  placeholder={i18n.t('git.remote.urlPlaceholder')}
+                  value={remoteUrl()}
+                  onInput={(e) => setRemoteUrl(e.currentTarget.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && void submitRemote()}
+                  class="w-full h-[26px] px-2 rounded-lg bg-[var(--bg-inset)] border border-[var(--border-subtle)] focus:border-[var(--accent-border)] focus:bg-[var(--bg-inset-focus)] outline-none text-[11px] font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] leading-normal"
+                />
+                <div class="flex items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="git-remote-add-cancel"
+                    class="h-[24px] px-2 rounded-lg border border-[var(--border-panel)] bg-[var(--bg-subtle)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+                    onClick={() => {
+                      setRemoteName('')
+                      setRemoteUrl('')
+                      setRemoteAddOpen(false)
+                    }}
+                  >
+                    {i18n.t('git.remote.cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="git-remote-add-confirm"
+                    disabled={!canAddRemote()}
+                    class="h-[24px] px-2 rounded-lg border border-[var(--border-panel)] bg-[var(--bg-subtle)] text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors disabled:opacity-50 disabled:pointer-events-none"
+                    onClick={() => void submitRemote()}
+                  >
+                    {i18n.t('git.remote.confirm')}
+                  </button>
+                </div>
+              </div>
+            </Show>
           </div>
         </Show>
       </div>
