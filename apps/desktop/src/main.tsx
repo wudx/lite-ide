@@ -19,6 +19,9 @@ import explorerCss from '../../../plugins/explorer/dist/plugin.css?raw'
 import searchManifest from '../../../plugins/search/plugin.json'
 import searchSource from '../../../plugins/search/dist/plugin.js?raw'
 import searchCss from '../../../plugins/search/dist/plugin.css?raw'
+import problemsManifest from '../../../plugins/problems/plugin.json'
+import problemsSource from '../../../plugins/problems/dist/plugin.js?raw'
+import problemsCss from '../../../plugins/problems/dist/plugin.css?raw'
 import gitManifest from '../../../plugins/git/plugin.json'
 import gitSource from '../../../plugins/git/dist/plugin.js?raw'
 import gitCss from '../../../plugins/git/dist/plugin.css?raw'
@@ -67,6 +70,11 @@ const EMBEDDED_PLUGINS: EmbeddedPluginSource[] = [
     manifest: asManifest(searchManifest),
     source: searchSource,
     assets: { 'plugin.css': searchCss },
+  },
+  {
+    manifest: asManifest(problemsManifest),
+    source: problemsSource,
+    assets: { 'plugin.css': problemsCss },
   },
   {
     manifest: asManifest(gitManifest),
