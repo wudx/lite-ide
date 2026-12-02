@@ -25,6 +25,9 @@ export const PREVIEW_CODE_ZH_CN: Record<string, string> = {
   'previewCode.status.lines': '{count} 行',
   'previewCode.status.wrap': '换行',
   'previewCode.status.wrapTitle': '切换自动换行',
+  'previewCode.status.aiComplete': 'AI',
+  'previewCode.status.aiCompleteTitle':
+    'AI Tab 补全：输入停顿后给出灰色建议，Tab 采纳，Esc 关闭（需在设置「模型」中配置 API Key）',
   'previewCode.mergeConflictCount': '检测到 {count} 处合并冲突',
   'previewCode.prevConflict': '上个冲突',
   'previewCode.nextConflict': '下个冲突',
@@ -59,6 +62,9 @@ export const PREVIEW_CODE_EN_US: Record<string, string> = {
   'previewCode.status.lines': '{count} lines',
   'previewCode.status.wrap': 'Wrap',
   'previewCode.status.wrapTitle': 'Toggle word wrap',
+  'previewCode.status.aiComplete': 'AI',
+  'previewCode.status.aiCompleteTitle':
+    'AI Tab completion: gray ghost text after a typing pause — Tab to accept, Esc to dismiss (configure an API key in Settings → Models)',
   'previewCode.mergeConflictCount': '{count} merge conflicts',
   'previewCode.prevConflict': 'Prev Conflict',
   'previewCode.nextConflict': 'Next Conflict',

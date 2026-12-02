@@ -32,6 +32,7 @@ import {
 import { tags } from '@lezer/highlight'
 import type { PreviewProps } from '@lite-ide/kernel'
 import {
+  AiModelKey,
   CodeNavigationKey,
   DEFAULT_BUFFER_MAX_BYTES,
   EditorBufferKey,
@@ -50,6 +51,8 @@ import Lock from 'lucide-solid/icons/lock'
 import Search from 'lucide-solid/icons/search'
 import AlertTriangle from 'lucide-solid/icons/triangle-exclamation-point'
 import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show, untrack } from 'solid-js'
+import { createAiCompletion, setAiSuggestion, type AiCompletionHandle } from './ai-complete'
+import { aiCompleteEnabled } from './ai-complete-state'
 import { CodeEditorCacheKey } from './editor-cache'
 import { CODEMIRROR_ZH_CN_PHRASES } from './i18n'
 import { CodeStatsKey } from './stats'
@@ -79,6 +82,7 @@ const listenerCompartment = new Compartment()
 const themeCompartment = new Compartment()
 const phrasesCompartment = new Compartment()
 const wrapCompartment = new Compartment()
+const completionCompartment = new Compartment()
 
 // Navigation reveal highlight: flashes the target line after a jump
 // (F12 / references panel row) and auto-clears shortly afterwards.
@@ -469,6 +473,9 @@ function buildEditorExtensions(
     ]),
     listenerCompartment.of(listenerExt),
     wrapCompartment.of(getWrapExtension()),
+    // The AI completion extension is injected per mounted file via
+    // completionCompartment.reconfigure() (see syncCompletion below).
+    completionCompartment.of([]),
     EditorView.contentAttributes.of({ tabindex: '0' }),
     languageCompartment.of([]),
   ]
@@ -482,6 +489,7 @@ export default function CodePreview(props: PreviewProps) {
   const codeStats = props.scope.tryGet(CodeStatsKey)
   const editorCache = props.scope.tryGet(CodeEditorCacheKey)
   const navigation = props.scope.tryGet(CodeNavigationKey)
+  const ai = props.scope.tryGet(AiModelKey)
 
   const [loading, setLoading] = createSignal(false)
   const [error, setError] = createSignal<string | null>(null)
@@ -502,6 +510,31 @@ export default function CodePreview(props: PreviewProps) {
   let readSeq = 0
   let langSeq = 0
   let flashTimer: ReturnType<typeof setTimeout> | undefined
+
+  // AI inline completion: one extension instance per mounted file (its
+  // timers/seq guards are file-scoped), swapped via completionCompartment.
+  let completionHandle: AiCompletionHandle | null = null
+  let completionFile: { fileName: string; languageLabel: string } | null = null
+
+  /** Installs (or removes) the AI completion extension for the mounted file. */
+  function syncCompletion() {
+    completionHandle?.dispose()
+    completionHandle = null
+    if (!view) return
+    if (!ai || !aiCompleteEnabled() || !completionFile) {
+      view.dispatch({ effects: completionCompartment.reconfigure([]) })
+      return
+    }
+    const handle = createAiCompletion({
+      chat: (req) => ai.chat(req),
+      isEnabled: () => aiCompleteEnabled(),
+      isConfigured: () => ai.isConfigured(),
+      fileName: completionFile.fileName,
+      languageLabel: completionFile.languageLabel,
+    })
+    completionHandle = handle
+    view.dispatch({ effects: completionCompartment.reconfigure(handle.extension) })
+  }
 
   /** Jump to a navigation location: place the cursor, center the line, flash. */
   function performReveal(request: RevealLocationRequest) {
@@ -566,6 +599,9 @@ export default function CodePreview(props: PreviewProps) {
   function saveMountedToCache() {
     if (!view || !mountedRelPath || !editorCache) return
     if (!buffers.hasBuffer(mountedRelPath)) return
+    // A visible ghost-text suggestion must not survive into the editor cache:
+    // restoring it minutes later would resurrect a stale prediction.
+    view.dispatch({ effects: setAiSuggestion.of(null) })
     editorCache.set(mountedRelPath, {
       state: view.state,
       scrollTop: view.scrollDOM.scrollTop,
@@ -738,6 +774,12 @@ export default function CodePreview(props: PreviewProps) {
     }
 
     updateStatsFromView(buf.relPath, label)
+    // Mount the AI completion extension for this file (cached restores carry a
+    // stale instance whose timers were disposed by the previous syncCompletion).
+    // untrack: the toggle effect below is the reactive path for the enabled
+    // signal — the file-load effect must not subscribe to it.
+    completionFile = { fileName: buf.relPath, languageLabel: label }
+    untrack(() => syncCompletion())
     // setState() swaps the document without running the update listener, so
     // the navigation cursor must be re-published for the newly mounted file.
     reportCursor(buf.relPath)
@@ -814,6 +856,7 @@ export default function CodePreview(props: PreviewProps) {
     window.removeEventListener('keyup', handleCtrlTrackKeyUp, true)
     window.removeEventListener('blur', handleCtrlTrackBlur)
     if (flashTimer) clearTimeout(flashTimer)
+    completionHandle?.dispose()
     navigation?.setCursor(null)
     saveMountedToCache()
     codeStats?.setStats(null)
@@ -863,6 +906,13 @@ export default function CodePreview(props: PreviewProps) {
     } finally {
       isApplyingExternal = false
     }
+  })
+
+  // Mount/unmount the AI completion extension when the status-bar toggle flips.
+  createEffect(() => {
+    aiCompleteEnabled()
+    if (!view) return
+    syncCompletion()
   })
 
   // Restore or reset byte cap when switching files.

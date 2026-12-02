@@ -6,6 +6,18 @@
 @import "tailwindcss/theme.css";
 @import "tailwindcss/utilities.css";
 
+/*
+ * AI inline completion ghost text. `pre-wrap` renders the suggestion's own
+ * newlines (multi-line suggestions stay inside one CM widget) while keeping
+ * long lines inside the editor width; the widget is display-only.
+ */
+.cm-ghostText {
+  color: var(--text-muted);
+  opacity: 0.8;
+  white-space: pre-wrap;
+  pointer-events: none;
+}
+
 /* CodeMirror search & replace panel polish */
 .cm-panel.cm-search {
   padding: 8px 12px;

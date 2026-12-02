@@ -1,6 +1,8 @@
 import type { ProjectScope } from '@lite-ide/kernel'
 import { formatBytes, getI18n, ProjectSelectionKey } from '@lite-ide/workbench'
+import Sparkles from 'lucide-solid/icons/sparkles'
 import { createMemo, Show } from 'solid-js'
+import { aiCompleteEnabled, toggleAiComplete } from './ai-complete-state'
 import { CodeStatsKey } from './stats'
 import { toggleWordWrap, wordWrap } from './wrap-state'
 
@@ -45,6 +47,22 @@ export function CodeStatusBarItem(props: { scope?: ProjectScope }) {
           <span class="uppercase">{stats()?.encoding ?? file().encoding}</span>
           <span class="text-[var(--divider)]">·</span>
           <span>{formatBytes(stats()?.size ?? file().size)}</span>
+          <span class="text-[var(--divider)]">·</span>
+          <button
+            type="button"
+            data-testid="statusbar-ai-complete"
+            title={i18n().t('previewCode.status.aiCompleteTitle')}
+            aria-pressed={aiCompleteEnabled()}
+            class={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md transition-colors duration-150 ${
+              aiCompleteEnabled()
+                ? 'text-[var(--accent)] bg-[var(--bg-hover)]'
+                : 'hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+            }`}
+            onClick={toggleAiComplete}
+          >
+            <Sparkles class="w-3 h-3" />
+            <span>{i18n().t('previewCode.status.aiComplete')}</span>
+          </button>
           <span class="text-[var(--divider)]">·</span>
           <button
             type="button"
