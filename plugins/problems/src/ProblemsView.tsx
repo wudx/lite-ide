@@ -5,7 +5,6 @@ import ChevronRight from 'lucide-solid/icons/chevron-right'
 import ChevronsDownUp from 'lucide-solid/icons/chevrons-down-up'
 import ChevronsUpDown from 'lucide-solid/icons/chevrons-up-down'
 import CircleX from 'lucide-solid/icons/circle-x'
-import InfoIcon from 'lucide-solid/icons/info'
 import RefreshCw from 'lucide-solid/icons/refresh-cw'
 import TriangleAlert from 'lucide-solid/icons/triangle-exclamation-point'
 import { createMemo, For, Show, Switch, Match } from 'solid-js'
@@ -28,8 +27,6 @@ function severityIconClass(severity: ProblemSeverity): string {
       return 'text-[var(--danger-icon)]'
     case 'warning':
       return 'text-[var(--warning-icon)]'
-    case 'info':
-      return 'text-[var(--accent)]'
   }
 }
 
@@ -39,8 +36,6 @@ function severityIcon(severity: ProblemSeverity) {
       return CircleX
     case 'warning':
       return TriangleAlert
-    case 'info':
-      return InfoIcon
   }
 }
 
@@ -86,12 +81,10 @@ export function ProblemsView(props: ProblemsViewProps) {
     if (store.scanning() && !store.hasScanned()) return i18n.t('problems.scanning')
     const errors = store.totalErrors()
     const warnings = store.totalWarnings()
-    const infos = store.totalInfos()
-    if (errors === 0 && warnings === 0 && infos === 0) return i18n.t('problems.summaryClean')
+    if (errors === 0 && warnings === 0) return i18n.t('problems.summaryClean')
     const parts: string[] = []
     if (errors > 0) parts.push(i18n.t('problems.countErrors', { n: errors }))
     if (warnings > 0) parts.push(i18n.t('problems.countWarnings', { n: warnings }))
-    if (infos > 0) parts.push(i18n.t('problems.countInfos', { n: infos }))
     return parts.join(i18n.t('problems.summaryJoin'))
   })
 

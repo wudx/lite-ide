@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest'
 import {
   isScannablePath,
   PROBLEMS_MAX_PER_FILE,
-  PROBLEMS_MAX_TODOS_PER_FILE,
   profileOf,
   scanProblems,
   shouldScanFileSize,
@@ -131,31 +130,114 @@ describe('JSON validation', () => {
   })
 })
 
-describe('TODO tags', () => {
-  it('collects word-boundary markers as info items', () => {
-    const items = scanProblems(
-      'src/demo.ts',
-      '// TODO: fix\n// FIXME later\nconst xxx = "TODO in string"\n// XTRA note',
-    )
-    const todos = items.filter((item) => item.code === 'todoTag')
-    expect(todos.map((item) => item.params?.tag)).toEqual(['TODO', 'FIXME'])
-    expect(todos.every((item) => item.severity === 'info')).toBe(true)
-  })
-
-  it('caps tags per file', () => {
-    const content = Array.from({ length: PROBLEMS_MAX_TODOS_PER_FILE + 5 }, (_, i) => `// TODO ${i}`).join('\n')
-    expect(scanProblems('src/demo.ts', content)).toHaveLength(PROBLEMS_MAX_TODOS_PER_FILE)
-  })
-})
-
 describe('caps and unknown extensions', () => {
-  it('markdown gets TODO tags only — no bracket checks on snippets', () => {
+  it('files without a code profile are not scanned at all', () => {
     const content = '# Title\n\n```ts\nconst broken = [1, 2\n```\n\n// TODO: finish doc\n'
-    expect(codesOf('README.md', content)).toEqual(['todoTag'])
+    expect(codesOf('README.md', content)).toEqual([])
+    expect(codesOf('notes.txt', '// TODO: write\nconst x = (1\n')).toEqual([])
+  })
+
+  it('TODO markers are not problems', () => {
+    const content = '// TODO: fix\n// FIXME later\nconst xxx = "TODO in string"\n'
+    expect(scanProblems('src/demo.ts', content)).toEqual([])
   })
 
   it('caps problems per file', () => {
     const content = Array.from({ length: PROBLEMS_MAX_PER_FILE + 10 }, (_, i) => `const a${i} = 'unclosed ${i}`).join('\n')
     expect(scanProblems('src/demo.ts', content)).toHaveLength(PROBLEMS_MAX_PER_FILE)
+  })
+})
+
+describe('real-world false positives (regression corpus)', () => {
+  it('masks regex literals — brackets and quotes inside stay unreported', () => {
+    const content = [
+      'const OPEN_PAREN = /\\(/;',
+      'if (/[",]/.test(value)) {}',
+      'const p = rel.replace(/\\//g, sep)',
+      "const seg = /^[A-Za-z0-9\\-_.~+@(),$!*'%;:]+$/",
+      'const escaped = raw.replace(/"/g, "&quot;")',
+      'const dirs = [/^solid-js/, /^@lite-ide\\//, /^liteide$/]',
+    ].join('\n')
+    expect(scanProblems('src/demo.ts', content)).toEqual([])
+  })
+
+  it('still treats division as division, not a regex start', () => {
+    expect(scanProblems('src/demo.ts', 'const avg = (a + b) / 2 / count')).toEqual([])
+  })
+
+  it('masks a regex literal right after the return keyword', () => {
+    const content = 'function f(s: string): boolean {\n  return /^\\s*[^{;]*\\{/.test(s)\n}'
+    expect(scanProblems('src/demo.ts', content)).toEqual([])
+  })
+
+  it('masks a regex literal after an arrow function body', () => {
+    const content = [
+      'const isQuote = (s: string) => /[\'"]/.test(s)',
+      'const tight = (s) => /[{;]/.test(s)',
+    ].join('\n')
+    expect(scanProblems('src/demo.ts', content)).toEqual([])
+  })
+
+  it('does not start a block comment at a glob in JSX text', () => {
+    const content = [
+      'export function Demo() {',
+      '  return (',
+      '    <p class="font-mono">src/*.tmp</p>',
+      '  )',
+      '}',
+    ].join('\n')
+    expect(scanProblems('src/Demo.tsx', content)).toEqual([])
+  })
+
+  it('still masks compact real comments glued to an identifier', () => {
+    expect(scanProblems('src/demo.ts', 'let x = a/* note ( */ + 1')).toEqual([])
+  })
+
+  it('does not start a string at an apostrophe in JSX text', () => {
+    const content = "export function Demo() {\n  return <p>Don't panic</p>\n}"
+    expect(scanProblems('src/Demo.tsx', content)).toEqual([])
+  })
+
+  it('masks Rust byte and char literals after a word character', () => {
+    const content = ['pub fn demo() {', "    let open = b'(';", "    let close = b')';", '}'].join('\n')
+    expect(scanProblems('src/lib.rs', content)).toEqual([])
+  })
+
+  it('masks Rust raw strings whose backslash would swallow the closer', () => {
+    // `r"\"` is a complete literal: escapes are literal in raw strings.
+    const content = [
+      'fn key_of(path: &str) -> String {',
+      '    let unified = path.trim().replace(\'/\', r"\\");',
+      '}',
+    ].join('\n')
+    expect(scanProblems('src/lib.rs', content)).toEqual([])
+  })
+
+  it('masks Windows path raw strings and hash-delimited raw strings', () => {
+    const content = [
+      'let stripped = resolved.strip_prefix(r"\\\\?\\");',
+      'const text = r#"he said "hi" loudly"#;',
+      'const pattern = r"\\d+\\s*";',
+    ].join('\n')
+    expect(scanProblems('src/lib.rs', content)).toEqual([])
+  })
+
+  it('keeps identifier-adjacent quotes in Rust as normal strings', () => {
+    const content = 'let s = other"x";\nlet t = br"bytes\\";'
+    expect(scanProblems('src/lib.rs', content)).toEqual([])
+  })
+
+  it('masks strings directly after keywords in minified code', () => {
+    // Minified JS emits `case')':` with no space after the keyword.
+    expect(scanProblems('dist/app.min.js', "switch(v){case')':f()}")).toEqual([])
+  })
+
+  it('does not treat :// in an unquoted scss url() as a line comment', () => {
+    const css = 'a {\n  background: url(http://example.com/a.png);\n  color: red;\n}'
+    expect(scanProblems('styles/main.scss', css)).toEqual([])
+  })
+
+  it('still treats a comment after a ternary colon as a comment', () => {
+    expect(scanProblems('src/demo.ts', 'const y = cond ? 1 :// note ( unbalanced\nconst z = 1')).toEqual([])
   })
 })

@@ -21,8 +21,10 @@ test('problems panel lists heuristic issues and jumps to the source line', async
   await page.keyboard.press('ControlOrMeta+Shift+M')
 
   const summary = workspace.getByTestId('problems-summary')
-  // src/broken.ts fixture: 1 unterminated string, 1 unclosed bracket, 1 TODO tag.
-  await expect(summary).toContainText('2 个错误、1 个提示', { timeout: 15_000 })
+  // src/broken.ts fixture: 1 unterminated string, 1 unclosed bracket. TODO
+  // markers are not problems and never surface in this panel.
+  await expect(summary).toContainText('2 个错误', { timeout: 15_000 })
+  await expect(summary).not.toContainText('提示')
 
   const fileRow = workspace.getByTestId('problems-file-src/broken.ts')
   await expect(fileRow).toBeVisible()
@@ -32,7 +34,7 @@ test('problems panel lists heuristic issues and jumps to the source line', async
   // Collapse the file group: items hide, the summary stays put.
   await workspace.getByTestId('problems-collapse-all').click()
   await expect(workspace.getByTestId('problems-item-src/broken.ts:6:16')).toHaveCount(0)
-  await expect(summary).toContainText('2 个错误、1 个提示')
+  await expect(summary).toContainText('2 个错误')
   await workspace.getByTestId('problems-collapse-all').click()
 
   // Clicking a problem opens the file and reveals the exact line.
@@ -43,7 +45,7 @@ test('problems panel lists heuristic issues and jumps to the source line', async
   expect(consoleErrors).toEqual([])
 })
 
-test('statusbar block reflects error totals and reopens the panel', async ({ page }, testInfo) => {
+test('statusbar block reflects error totals and toggles the panel', async ({ page }, testInfo) => {
   const consoleErrors = trackConsoleErrors(page)
 
   await page.goto('/')
@@ -55,12 +57,22 @@ test('statusbar block reflects error totals and reopens the panel', async ({ pag
   await expect(statusItem).toContainText('2')
   await page.screenshot({ path: testInfo.outputPath('problems-statusbar.png'), animations: 'disabled' })
 
-  // Reopen the panel from the status bar (it starts closed on a fresh page).
+  // Toggle the panel from the status bar (it starts closed on a fresh page).
   // Panel content lives inside the active section.
   const workspace = page.locator('section[data-active="true"]')
   await statusItem.click()
   await expect(workspace.getByTestId('problems-tree')).toBeVisible()
   await expect(workspace.getByTestId('panel-tab-problems')).toBeVisible()
+  await expect(statusItem).toHaveAttribute('aria-pressed', 'true')
+  await page.screenshot({
+    path: testInfo.outputPath('problems-statusbar-open.png'),
+    animations: 'disabled',
+  })
+
+  // A second click closes the panel again, mirroring the terminal entry.
+  await statusItem.click()
+  await expect(workspace.getByTestId('problems-tree')).not.toBeVisible()
+  await expect(statusItem).toHaveAttribute('aria-pressed', 'false')
 
   expect(consoleErrors).toEqual([])
 })

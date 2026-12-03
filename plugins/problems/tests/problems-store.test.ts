@@ -105,6 +105,7 @@ describe('createProblemsStore', () => {
       {
         'src/broken.ts': { content: BROKEN_TS },
         'src/clean.ts': { content: CLEAN_TS },
+        // Profile-less files yield no problems, so the markdown never shows up.
         'README.md': { content: '# Docs\n\n// TODO: write more\n' },
       },
       async (store) => {
@@ -113,18 +114,12 @@ describe('createProblemsStore', () => {
 
         expect(store.hasScanned()).toBe(true)
         expect(store.scanning()).toBe(false)
-        expect(store.entries().map((entry) => entry.relPath)).toEqual([
-          'README.md',
-          'src/broken.ts',
-        ])
+        expect(store.entries().map((entry) => entry.relPath)).toEqual(['src/broken.ts'])
         expect(store.totalErrors()).toBe(1)
         expect(store.totalWarnings()).toBe(0)
-        expect(store.totalInfos()).toBe(2)
 
         const broken = store.entries().find((entry) => entry.relPath === 'src/broken.ts')!
-        expect(broken.items.map((item) => item.code)).toEqual(
-          expect.arrayContaining(['unterminatedString', 'todoTag']),
-        )
+        expect(broken.items.map((item) => item.code)).toEqual(['unterminatedString'])
       },
     )
   }, 10_000)

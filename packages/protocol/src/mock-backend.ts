@@ -283,21 +283,19 @@ export async function persistState(snapshot: string) {
         mime: 'text/typescript',
         content: `${LONG_REFERENCE_TS}\n`,
       },
-      // 问题面板 fixture：字符串字面量未闭合（第 6 行）、任务标记（第 10 行）、
-      // 括号未闭合（第 13 行）。e2e/problems.spec.ts 断言依赖确切行位与计数，
-      // 调整内容时同步更新。
+      // 问题面板 fixture：字符串字面量未闭合（第 6 行）、方括号未闭合（第 12 行）。
+      // e2e/problems.spec.ts 断言依赖确切行位与计数，调整内容时同步更新。
       'src/broken.ts': {
         mime: 'text/typescript',
-        content: `// Known-issue fixture for the Problems panel: an unclosed bracket, an
-// unterminated string literal and a task marker below feed the e2e
-// assertions in problems.spec.ts.
+        content: `// Known-issue fixture for the Problems panel: an unterminated string
+// literal and an unclosed bracket below feed the e2e assertions in
+// problems.spec.ts.
 
 export function halfOpen(limit: number): string {
   const note = 'missing closer
   return \`picked \${limit}\`
 }
 
-// TODO: turn this into a valid config object
 export const config = {
   name: 'broken-demo',
   items: [1, 2, 3,

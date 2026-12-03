@@ -6,7 +6,7 @@ import { createMemo, Show } from 'solid-js'
 import { ProblemsStoreKey, PROBLEMS_PANEL_ID } from './problems-store'
 
 /**
- * Status bar block with project error/warning totals; a click opens the
+ * Status bar block with project error/warning totals; a click toggles the
  * Problems panel. Hidden until the first scan finished so unscanned projects
  * never advertise a stale zero.
  */
@@ -40,6 +40,12 @@ export function ProblemsStatusBarItem(props: { scope?: ProjectScope }) {
               : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
           }`}
           onClick={() => {
+            // Toggle, mirroring the terminal entry: a second click on the
+            // active panel hides it instead of re-opening.
+            if (active()) {
+              state().setVisible(false)
+              return
+            }
             state().setVisible(true)
             state().setActivePanelId(PROBLEMS_PANEL_ID)
           }}

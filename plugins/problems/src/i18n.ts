@@ -4,7 +4,6 @@ export const PROBLEMS_ZH_CN: Record<string, string> = {
   'problems.statusbar.toggle': '切换问题面板',
   'problems.countErrors': '{n} 个错误',
   'problems.countWarnings': '{n} 个警告',
-  'problems.countInfos': '{n} 个提示',
   'problems.summaryJoin': '、',
   'problems.summaryClean': '未发现问题',
   'problems.scanning': '正在扫描…',
@@ -19,7 +18,6 @@ export const PROBLEMS_ZH_CN: Record<string, string> = {
   'problems.diag.unbalancedClose': '多余的“{char}”',
   'problems.diag.unterminatedComment': '块注释缺少闭合的 “*/”',
   'problems.diag.unterminatedString': '字符串字面量未闭合',
-  'problems.diag.todoTag': '{tag} 标记：待处理的代码位置',
   'problems.diag.invalidJson': 'JSON 解析失败：{message}',
 }
 
@@ -29,7 +27,6 @@ export const PROBLEMS_EN_US: Record<string, string> = {
   'problems.statusbar.toggle': 'Toggle Problems Panel',
   'problems.countErrors': '{n} errors',
   'problems.countWarnings': '{n} warnings',
-  'problems.countInfos': '{n} hints',
   'problems.summaryJoin': ', ',
   'problems.summaryClean': 'No problems found',
   'problems.scanning': 'Scanning…',
@@ -45,6 +42,5 @@ export const PROBLEMS_EN_US: Record<string, string> = {
   'problems.diag.unbalancedClose': 'Unmatched "{char}"',
   'problems.diag.unterminatedComment': 'Block comment is missing its closing "*/"',
   'problems.diag.unterminatedString': 'String literal is not closed',
-  'problems.diag.todoTag': '{tag} marker: unfinished code location',
   'problems.diag.invalidJson': 'JSON parse failed: {message}',
 }

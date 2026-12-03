@@ -39,7 +39,6 @@ export interface ProblemsStore {
   readonly entries: Accessor<readonly FileProblemsEntry[]>
   readonly totalErrors: Accessor<number>
   readonly totalWarnings: Accessor<number>
-  readonly totalInfos: Accessor<number>
   readonly scanning: Accessor<boolean>
   /** True once the first scan of this project has completed. */
   readonly hasScanned: Accessor<boolean>
@@ -82,7 +81,6 @@ export function createProblemsStore(deps: ProblemsStoreDeps): ProblemsStore {
 
   const totalErrors = () => countBySeverity('error')
   const totalWarnings = () => countBySeverity('warning')
-  const totalInfos = () => countBySeverity('info')
 
   function countBySeverity(severity: ProblemItem['severity']): number {
     let total = 0
@@ -292,7 +290,6 @@ export function createProblemsStore(deps: ProblemsStoreDeps): ProblemsStore {
     entries,
     totalErrors,
     totalWarnings,
-    totalInfos,
     scanning,
     hasScanned,
     collapsedFiles,

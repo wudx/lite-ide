@@ -25,7 +25,6 @@ export {
   PROBLEMS_MAX_FILE_BYTES,
   PROBLEMS_MAX_FILES,
   PROBLEMS_MAX_PER_FILE,
-  PROBLEMS_MAX_TODOS_PER_FILE,
   scanProblems,
   shouldScanFileSize,
   type LanguageProfile,
