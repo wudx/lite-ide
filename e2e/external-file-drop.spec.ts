@@ -2,7 +2,8 @@ import { expect, test, type Page } from '@playwright/test'
 
 // 拖入外部文件：模拟 OS 级文件拖放（DataTransfer + DragEvent 派发到 window），
 // 断言文本进入可编辑的代码视图并经另存为落入项目、其余类型走只读视图
-// （图片/二进制/超限文本），以及拖放遮罩的出现与消失。
+// （图片/二进制/超限文本），拖放遮罩的出现与消失，以及桌面端带原始路径的
+// 拖入（mock 经 __liteidePath 注入）可直接写回、不弹另存为。
 test.use({ viewport: { width: 1100, height: 720 }, reducedMotion: 'reduce' })
 
 const SAVE_AS_PLACEHOLDER = 'notes.md 或 src/notes.md'
@@ -15,6 +16,8 @@ interface DropFile {
   name: string
   mime: string
   base64: string
+  /** 模拟桌面端 drag-drop 事件提供的绝对路径；浏览器真实拖放没有该值。 */
+  osPath?: string
 }
 
 const TEXT_FILE: DropFile = {
@@ -43,7 +46,11 @@ async function dropFromOS(page: Page, files: DropFile[]): Promise<void> {
     const dt = new DataTransfer()
     for (const p of payloads) {
       const bytes = Uint8Array.from(atob(p.base64), (c) => c.charCodeAt(0))
-      dt.items.add(new File([bytes], p.name, { type: p.mime }))
+      const file = new File([bytes], p.name, { type: p.mime })
+      if (p.osPath) {
+        Object.defineProperty(file, '__liteidePath', { value: p.osPath })
+      }
+      dt.items.add(file)
     }
     window.dispatchEvent(
       new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }),
@@ -146,6 +153,62 @@ test('dropped text file opens editable and saves into the project on demand', as
   await expect(tab).toHaveCount(0)
   await page.getByRole('treeitem', { name: 'hello.txt' }).click()
   await expect(workspace.locator('.cm-content')).toContainText('second line edited again')
+
+  expect(consoleErrors).toEqual([])
+})
+
+test('a dropped file with an origin path saves straight back without save-as', async ({
+  page,
+}, testInfo) => {
+  const consoleErrors: string[] = []
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text())
+  })
+  page.on('pageerror', (err) => consoleErrors.push(String(err)))
+
+  await page.goto('/')
+  await expect(page.getByRole('tree')).toBeVisible()
+
+  // 模拟桌面端：拖入时携带原始绝对路径（真实路径由 Tauri drag-drop 事件提供）。
+  await dropFromOS(page, [
+    { ...TEXT_FILE, osPath: 'C:/Users/demo/Desktop/hello.txt' },
+  ])
+
+  const workspace = activeWorkspace(page)
+  const tab = workspace.getByRole('tab', { name: 'hello.txt' })
+  await expect(tab).toHaveAttribute('aria-selected', 'true')
+  await expect(workspace.getByText('外部文件', { exact: true })).toBeVisible()
+
+  // 未修改时与磁盘一致：直接显示"已保存"（无路径的拖入不算已保存）。
+  await expect(workspace.getByText('已保存', { exact: true })).toBeVisible()
+
+  // 编辑 → Ctrl+S 直接写回原文件：不弹另存为，脏标记消失回到"已保存"。
+  const editor = workspace.locator('.cm-content')
+  await editor.click()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.type(' saved in place')
+  await expect(workspace.getByText('未保存', { exact: true })).toBeVisible()
+  await page.keyboard.press('Control+s')
+  await expect(workspace.getByText('已保存', { exact: true })).toBeVisible()
+  await expect(workspace.getByText('未保存', { exact: true })).toHaveCount(0)
+  await expect(workspace.getByPlaceholder(SAVE_AS_PLACEHOLDER)).toHaveCount(0)
+  await page.screenshot({
+    path: testInfo.outputPath('external-direct-save.png'),
+    animations: 'disabled',
+  })
+
+  // 再编辑后关页签选"保存"：直接写回并关闭，全程不出现另存为弹层。
+  await editor.click()
+  await page.keyboard.press('Control+End')
+  await page.keyboard.type(' again')
+  await expect(workspace.getByText('未保存', { exact: true })).toBeVisible()
+  await page.keyboard.press('Control+w')
+  const dialog = page.getByRole('dialog')
+  await expect(dialog).toContainText('是否保存对“hello.txt”所做的更改？')
+  await dialog.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(tab).toHaveCount(0)
+  await expect(workspace.getByPlaceholder(SAVE_AS_PLACEHOLDER)).toHaveCount(0)
+  await expect(dialog).toBeHidden()
 
   expect(consoleErrors).toEqual([])
 })

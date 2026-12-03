@@ -15,7 +15,7 @@ use tauri::ipc::Channel;
 use tauri::{Emitter, Manager, State};
 
 use crate::error::AppError;
-use crate::fs::{DirEntry, FileMeta, TextPayload, WriteTextResult};
+use crate::fs::{DirEntry, ExternalDropRegistry, FileMeta, TextPayload, WriteExternalResult, WriteTextResult};
 use crate::git::{
     GitBranchInfo, GitCommitInfo, GitCommitResult, GitDiffFile, GitStashEntry, GitStatus,
 };
@@ -143,6 +143,50 @@ fn fs_reveal_in_file_manager(
 ) -> Result<(), AppError> {
     let root = manager.get_canonical_root(&project_id)?;
     fs::reveal_in_file_manager(&root, &rel_path)
+}
+
+/// 记录一次原生拖放捕获的外部文件绝对路径：只有注册过的路径允许读回与写回。
+#[tauri::command]
+fn fs_register_external_path(
+    registry: State<'_, Arc<ExternalDropRegistry>>,
+    abs_path: String,
+) -> Result<(), AppError> {
+    registry.register(&abs_path)?;
+    Ok(())
+}
+
+/// 读回已注册拖入路径的字节，供前端构造外部页签的内存 File。响应为原始
+/// 字节：前 8 字节 LE 是文件 mtime，其后是文件内容（避免大文件 base64）。
+#[tauri::command]
+async fn fs_read_external(
+    registry: State<'_, Arc<ExternalDropRegistry>>,
+    abs_path: String,
+) -> Result<tauri::ipc::Response, AppError> {
+    let payload = fs::read_external(&registry, &abs_path, fs::EXTERNAL_DROP_MAX_BYTES).await?;
+    let mut body = Vec::with_capacity(8 + payload.bytes.len());
+    body.extend_from_slice(&payload.modified_ms.to_le_bytes());
+    body.extend_from_slice(&payload.bytes);
+    Ok(tauri::ipc::Response::new(body))
+}
+
+/// 直接保存：把编辑内容写回已注册拖入路径的原文件（外部页签 Ctrl+S）。
+/// 前端带回上次已知 mtime，磁盘已变化时拒绝（EXTERNAL_MODIFIED）。
+#[tauri::command]
+async fn fs_write_external(
+    registry: State<'_, Arc<ExternalDropRegistry>>,
+    abs_path: String,
+    content: String,
+    encoding: Option<String>,
+    expected_modified_ms: Option<u64>,
+) -> Result<WriteExternalResult, AppError> {
+    fs::write_external(
+        &registry,
+        &abs_path,
+        &content,
+        encoding.as_deref(),
+        expected_modified_ms,
+    )
+    .await
 }
 
 /// 从启动参数中找到项目文件夹，供冷启动与二次启动共用。
@@ -491,6 +535,8 @@ pub fn run() {
 
     let manager = Arc::new(ProjectManager::new());
     let protocol_manager = Arc::clone(&manager);
+    // 拖入外部文件的会话级注册表：直接保存写回原文件的授权来源。
+    let external_registry = Arc::new(ExternalDropRegistry::default());
 
     tauri::Builder::default()
         // single-instance 必须最先注册：点击跳转列表条目时，若应用已在运行，
@@ -506,6 +552,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .manage(manager)
+        .manage(external_registry)
         .register_asynchronous_uri_scheme_protocol("workspace", move |ctx, request, responder| {
             protocol::handle_workspace_request(
                 Arc::clone(&protocol_manager),
@@ -556,6 +603,9 @@ pub fn run() {
             fs_rename_path,
             fs_delete_path,
             fs_reveal_in_file_manager,
+            fs_register_external_path,
+            fs_read_external,
+            fs_write_external,
             git_status,
             git_stage,
             git_unstage,

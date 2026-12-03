@@ -82,6 +82,16 @@ describe('external file store', () => {
     expect(entry.lineCount).toBe(3)
     expect(entry.truncated).toBe(false)
     expect(entry.size).toBe(16)
+    // 浏览器拖放拿不到路径：默认匿名，保存走另存为。
+    expect(entry.originPath).toBeNull()
+  })
+
+  it('keeps the origin path captured from a desktop drop', async () => {
+    const store = createExternalFileStore()
+    const entry = await store.open(textFile('body', 'notes.txt'), {
+      originPath: 'C:/Users/me/Desktop/notes.txt',
+    })
+    expect(entry.originPath).toBe('C:/Users/me/Desktop/notes.txt')
   })
 
   it('does not count a trailing newline as an extra line', async () => {

@@ -15,6 +15,7 @@ import type {
   TerminalSessionHandle,
   TextPayload,
   WorkspaceBackend,
+  WriteExternalResult,
   WriteTextResult,
 } from './types'
 
@@ -150,6 +151,31 @@ export function createTauriBackend(): WorkspaceBackend {
         return null
       }
       return relPath
+    },
+
+    // 拖入外部文件：路径来自原生 drag-drop 事件，仅本会话注册过的绝对路径
+    // 允许读回字节与直接写回原文件（见 Rust 侧 ExternalDropRegistry）。
+    async registerExternalPath(absPath: string): Promise<void> {
+      await invoke<void>('fs_register_external_path', { absPath })
+    },
+
+    async readExternal(absPath: string): Promise<ArrayBuffer> {
+      // Rust 端返回原始字节（ipc::Response）：前 8 字节 LE 为文件 mtime，其后为内容。
+      return invoke<ArrayBuffer>('fs_read_external', { absPath })
+    },
+
+    async writeExternalFile(
+      absPath: string,
+      content: string,
+      encoding?: string,
+      expectedModifiedMs?: number,
+    ): Promise<WriteExternalResult> {
+      return invoke<WriteExternalResult>('fs_write_external', {
+        absPath,
+        content,
+        encoding,
+        expectedModifiedMs,
+      })
     },
 
     // 外部插件管理：桌面端由 Rust 侧维护应用数据目录下的 plugins/ 文件夹。

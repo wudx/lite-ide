@@ -1,5 +1,6 @@
 import { DisposableStore, toDisposable, type AppKernel } from '@lite-ide/kernel'
 import { isTauriEnvironment } from '@lite-ide/protocol'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import FileUp from 'lucide-solid/icons/file-up'
 import { createSignal, For, onCleanup, onMount, Show } from 'solid-js'
@@ -14,7 +15,7 @@ import { ExternalFilesKey, canEditExternal, type ExternalFileEntry } from '../ex
 import { getI18n } from '../i18n'
 import { SettingsDialogKey } from '../dialogs'
 import { CodeNavigationKey } from '../navigation'
-import { LayoutStateKey, ProjectSelectionKey, ThemeStateKey } from '../services'
+import { LayoutStateKey, ProjectSelectionKey, ThemeStateKey, WorkspaceBackendKey } from '../services'
 import { QuickOpenKey } from '../quick-open'
 import { AppearanceSettings } from './AppearanceSettings'
 import { ConfirmDialog } from './ConfirmDialog'
@@ -43,13 +44,15 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
     const layout = props.kernel.get(LayoutStateKey)
 
     /**
-     * Opens files dropped from the OS as external tabs in the active project.
-     * Editable text is seeded as an editor buffer first so the code view
-     * finds it instead of reading the virtual path through the backend; other
-     * kinds stay read-only. Unreadable sources are skipped (with a console
-     * note) instead of failing the whole drop.
+     * Opens dropped files as external tabs in the active project. Editable
+     * text is seeded as an editor buffer first so the code view finds it
+     * instead of reading the virtual path through the backend; other kinds
+     * stay read-only. Unreadable sources are skipped (with a console note)
+     * instead of failing the whole drop.
      */
-    const openDroppedFiles = async (files: File[]) => {
+    const openExternalFiles = async (
+      inputs: Array<{ file: File; originPath: string | null }>,
+    ) => {
       const projects = props.kernel.projects()
       if (projects.length === 0) return
       const activeId = props.kernel.activeProjectId()
@@ -58,15 +61,67 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
       const selection = scope.tryGet(ProjectSelectionKey)
       const buffers = scope.tryGet(EditorBufferKey)
       if (!externals || !selection) return
-      for (const file of files) {
+      for (const { file, originPath } of inputs) {
         try {
-          const entry: ExternalFileEntry = await externals.open(file)
+          const entry: ExternalFileEntry = await externals.open(file, { originPath })
           if (canEditExternal(entry)) buffers?.seedExternal(entry)
           selection.openExternalTab(entry)
         } catch (err) {
           console.warn('[lite-ide] skipped dropped file:', file.name, err)
         }
       }
+    }
+
+    /**
+     * Browser/mock drops (HTML5): the files carry no OS path, so they stay
+     * anonymous and save through save-as — unless a demo/test backend
+     * injects one via getDroppedFilePath (kept registered like the desktop).
+     */
+    const openDroppedFiles = async (files: File[]) => {
+      const backend = props.kernel.get(WorkspaceBackendKey)
+      const inputs: Array<{ file: File; originPath: string | null }> = []
+      for (const file of files) {
+        let originPath: string | null = null
+        const captured = backend.getDroppedFilePath?.(file) ?? null
+        if (captured && backend.registerExternalPath) {
+          try {
+            await backend.registerExternalPath(captured)
+            originPath = captured
+          } catch {
+            // 注册失败（路径已失效等）：保持匿名，继续走另存为回退。
+          }
+        }
+        inputs.push({ file, originPath })
+      }
+      await openExternalFiles(inputs)
+    }
+
+    /**
+     * Desktop drops (native drag-drop events): the event payload carries the
+     * absolute paths. Each path is registered for session-scoped read/write
+     * back access, its bytes are read through the backend to build the same
+     * in-memory File the HTML5 path would produce, and the rest of the
+     * pipeline (open/seed/preview) is shared with the browser flow.
+     */
+    const openDroppedPaths = async (paths: string[]) => {
+      const backend = props.kernel.get(WorkspaceBackendKey)
+      const inputs: Array<{ file: File; originPath: string | null }> = []
+      for (const absPath of paths) {
+        try {
+          await backend.registerExternalPath?.(absPath)
+          const payload = await backend.readExternal?.(absPath)
+          if (!payload) throw new Error('backend cannot read dropped files')
+          // 前 8 字节（LE u64）为文件 mtime，其后为文件字节，见 readExternal 契约。
+          const modifiedMs = Number(new DataView(payload).getBigUint64(0, true))
+          const name =
+            absPath.replace(/\\/g, '/').split('/').filter(Boolean).pop() ?? absPath
+          const file = new File([payload.slice(8)], name, { lastModified: modifiedMs })
+          inputs.push({ file, originPath: absPath })
+        } catch (err) {
+          console.warn('[lite-ide] skipped dropped file:', absPath, err)
+        }
+      }
+      await openExternalFiles(inputs)
     }
 
     const dragHasFiles = (e: DragEvent): boolean => {
@@ -115,16 +170,39 @@ export function WorkbenchShell(props: WorkbenchShellProps) {
       void openDroppedFiles(files)
     }
 
-    window.addEventListener('dragenter', handleDragEnter)
-    window.addEventListener('dragover', handleDragOver)
-    window.addEventListener('dragleave', handleDragLeave)
-    window.addEventListener('drop', handleDrop)
-    onCleanup(() => {
-      window.removeEventListener('dragenter', handleDragEnter)
-      window.removeEventListener('dragover', handleDragOver)
-      window.removeEventListener('dragleave', handleDragLeave)
-      window.removeEventListener('drop', handleDrop)
-    })
+    if (isTauriEnvironment()) {
+      // 桌面端窗口配置 dragDropEnabled: true，由 Tauri 拦截原生拖放：事件直接
+      // 给出绝对路径（直接保存回原文件的来源），浏览器 HTML5 拖放不会触发。
+      void getCurrentWebview()
+        .onDragDropEvent((event) => {
+          const payload = event.payload
+          if (payload.type === 'enter') {
+            if (props.kernel.projects().length > 0) setDropActive(true)
+          } else if (payload.type === 'leave') {
+            setDropActive(false)
+          } else if (payload.type === 'drop') {
+            setDropActive(false)
+            if (payload.paths.length > 0) void openDroppedPaths(payload.paths)
+          }
+        })
+        .then((unlisten) => {
+          disposables.add(toDisposable(unlisten))
+        })
+        .catch((err) => {
+          console.warn('[lite-ide] native drag-drop events unavailable:', err)
+        })
+    } else {
+      window.addEventListener('dragenter', handleDragEnter)
+      window.addEventListener('dragover', handleDragOver)
+      window.addEventListener('dragleave', handleDragLeave)
+      window.addEventListener('drop', handleDrop)
+      onCleanup(() => {
+        window.removeEventListener('dragenter', handleDragEnter)
+        window.removeEventListener('dragover', handleDragOver)
+        window.removeEventListener('dragleave', handleDragLeave)
+        window.removeEventListener('drop', handleDrop)
+      })
+    }
 
     disposables.add(
       props.kernel.contribute('command', {

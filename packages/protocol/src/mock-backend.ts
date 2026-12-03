@@ -14,6 +14,7 @@ import type {
   TerminalSessionHandle,
   TextPayload,
   WorkspaceBackend,
+  WriteExternalResult,
   WriteTextResult,
 } from './types'
 
@@ -630,6 +631,9 @@ export function createMockBackend(): WorkspaceBackend {
   const terminalSessions = new Map<string, Map<string, MockShellSession>>()
   let terminalSessionSeq = 0
   let pickCursor = 0
+  // 拖入外部文件的直接保存：浏览器拿不到真实落盘路径，这里维护一个会话内
+  // 注册表镜像桌面端 ExternalDropRegistry 的语义，供演示与 e2e 注入。
+  const registeredExternalPaths = new Set<string>()
 
   for (const tpl of MOCK_REPO_TEMPLATES) {
     repoPool.set(tpl.rootPath, cloneRepoFromTemplate(tpl))
@@ -1018,6 +1022,40 @@ export function createMockBackend(): WorkspaceBackend {
     // 浏览器演示模式没有系统文件管理器：保持能力存在但为空操作，
     // 让“在文件管理器中打开”菜单项在 mock 下可安全点击（e2e 亦依赖此行为）。
     async revealInFileManager(): Promise<void> {},
+
+    // 拖入外部文件：浏览器拖放拿不到原始路径，__liteidePath 由演示/e2e 在构造
+    // File 时注入；注册过的路径才允许 writeExternalFile 直接写回。
+    getDroppedFilePath(file: File): string | null {
+      const injected = (file as { __liteidePath?: unknown }).__liteidePath
+      return typeof injected === 'string' && injected.length > 0 ? injected : null
+    },
+
+    async registerExternalPath(absPath: string): Promise<void> {
+      registeredExternalPaths.add(absPath)
+    },
+
+    async writeExternalFile(
+      absPath: string,
+      content: string,
+      encoding = 'utf-8',
+    ): Promise<WriteExternalResult> {
+      // expectedModifiedMs 忽略：内存快照没有并发写者，mtime 防线只在桌面有意义。
+      if (!registeredExternalPaths.has(absPath)) {
+        throw new Error(`External path not registered from a drop: ${absPath}`)
+      }
+      const enc = encoding.trim().toLowerCase() || 'utf-8'
+      if (!SUPPORTED_ENCODINGS.has(enc)) {
+        throw new Error(`Unsupported text encoding for writing: ${encoding}`)
+      }
+      const writtenBytes = new TextEncoder().encode(content).length
+      return {
+        size: writtenBytes,
+        modifiedMs: nextTimestamp(),
+        encoding: enc,
+        lineCount: content ? content.split('\n').length : 0,
+        writtenBytes,
+      }
+    },
 
     // 浏览器演示后端的插件管理：目录安装不可用，已装插件存 localStorage。
     async pluginList(): Promise<PluginListResult> {

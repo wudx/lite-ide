@@ -1,10 +1,11 @@
 use std::cmp::Ordering;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use content_inspector::{inspect, ContentType};
+use dashmap::DashMap;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Serialize;
 use tokio::io::AsyncReadExt;
@@ -17,6 +18,9 @@ use crate::project::{
 pub const DEFAULT_MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const HARD_MAX_TEXT_BYTES: usize = 20 * 1024 * 1024;
 const SNIFF_BYTES: usize = 8192;
+/// 拖入外部文件经 IPC 读回字节的上限：文本编辑上限远低于此（2MB），该值只为
+/// 媒体预览兜底；更大的文件（如长视频）跳过打开，避免整个内容驻留内存。
+pub const EXTERNAL_DROP_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -61,6 +65,64 @@ pub struct WriteTextResult {
     pub meta: FileMeta,
     pub line_count: usize,
     pub written_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteExternalResult {
+    pub size: u64,
+    pub modified_ms: u64,
+    pub encoding: String,
+    pub line_count: usize,
+    pub written_bytes: usize,
+}
+
+/// `read_external` 的返回：mtime 与文件字节分离，由 lib.rs 打包为原始 IPC
+/// 响应（8 字节 LE mtime + 文件字节），避免大文件 base64 序列化。
+#[derive(Debug)]
+pub struct ExternalFilePayload {
+    pub modified_ms: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// 拖入外部文件的会话级注册表：只有拖放时注册过的绝对路径允许读回字节与
+/// 写回原文件。前端从原生 drag-drop 事件取得路径，这里不区分调用方——与
+/// 仓库信任模型一致（能写插件目录的本地进程即可信），注册表只是程序性
+/// 护栏：直接写回永远只针对用户明确拖进编辑器的文件，而非任意路径写原语。
+#[derive(Default)]
+pub struct ExternalDropRegistry {
+    paths: DashMap<String, ()>,
+}
+
+impl ExternalDropRegistry {
+    /// 注册一个拖入路径：必须存在且是文件；两侧都经 canonicalize，Windows
+    /// 大小写/分隔符差异被归一，contains_key 精确命中。
+    pub fn register(&self, abs_path: &str) -> Result<PathBuf, AppError> {
+        let canonical = Self::canonicalize_existing(abs_path)?;
+        if !canonical.is_file() {
+            return Err(AppError::NotFile(abs_path.to_string()));
+        }
+        self.paths
+            .insert(canonical.to_string_lossy().into_owned(), ());
+        Ok(canonical)
+    }
+
+    pub fn resolve_registered(&self, abs_path: &str) -> Result<PathBuf, AppError> {
+        let canonical = Self::canonicalize_existing(abs_path)?;
+        if !self.paths.contains_key(canonical.to_string_lossy().as_ref()) {
+            return Err(AppError::ExternalNotRegistered(abs_path.to_string()));
+        }
+        Ok(canonical)
+    }
+
+    fn canonicalize_existing(abs_path: &str) -> Result<PathBuf, AppError> {
+        let cleaned = abs_path.trim();
+        if cleaned.is_empty() {
+            return Err(AppError::InvalidPath("empty path".to_string()));
+        }
+        std::fs::canonicalize(cleaned)
+            .map_err(|err| AppError::InvalidPath(format!("{abs_path}: {err}")))
+    }
 }
 
 pub fn list_dir(canonical_root: &Path, rel_path: &str) -> Result<Vec<DirEntry>, AppError> {
@@ -256,6 +318,104 @@ pub async fn write_text(
 
     Ok(WriteTextResult {
         meta,
+        line_count,
+        written_bytes,
+    })
+}
+
+fn modified_ms_of(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 读回一个已注册拖入路径的字节（构造外部页签内存 File 用）。超过上限直接
+/// 拒绝，避免把整段长视频拉进内存。
+pub async fn read_external(
+    registry: &ExternalDropRegistry,
+    abs_path: &str,
+    max_bytes: u64,
+) -> Result<ExternalFilePayload, AppError> {
+    let target = registry.resolve_registered(abs_path)?;
+    if !target.is_file() {
+        return Err(AppError::NotFile(abs_path.to_string()));
+    }
+
+    // open + take 有界读：元数据检查与实际读取之间文件仍可能增长（TOCTOU），
+    // 超 limit+1 即报错，而不是无界读入。
+    let mut file = tokio::fs::File::open(&target).await?;
+    let meta = file.metadata().await?;
+    let modified_ms = modified_ms_of(&meta);
+    if meta.len() > max_bytes {
+        return Err(AppError::ExternalTooLarge(format!(
+            "{abs_path} ({} bytes > {max_bytes})",
+            meta.len()
+        )));
+    }
+    let mut buf = Vec::with_capacity((max_bytes.min(meta.len())) as usize + 1);
+    // saturating_add：调用方传 u64::MAX（不设上限）时 +1 会溢出。
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf).await?;
+    if buf.len() as u64 > max_bytes {
+        return Err(AppError::ExternalTooLarge(format!(
+            "{abs_path} grew past {max_bytes} bytes while reading"
+        )));
+    }
+
+    Ok(ExternalFilePayload {
+        modified_ms,
+        bytes: buf,
+    })
+}
+
+/// 直接保存：把编辑内容写回已注册拖入路径的原文件。`expected_modified_ms`
+/// 是前端持有的上次已知 mtime（drop 时或上次写回回传）：磁盘 mtime 已变化
+/// 时拒绝写入，外部编辑器的改动绝不被静默覆盖（错误经前端转另存为兜底，
+/// 内容可救；无强制覆盖入口，重新拖入即刷新基线）。原文件在拖入后被删除/
+/// 移动时 canonicalize 失败，报 InvalidPath，同样转另存为回退。
+pub async fn write_external(
+    registry: &ExternalDropRegistry,
+    abs_path: &str,
+    content: &str,
+    encoding: Option<&str>,
+    expected_modified_ms: Option<u64>,
+) -> Result<WriteExternalResult, AppError> {
+    let target = registry.resolve_registered(abs_path)?;
+    if !target.is_file() {
+        return Err(AppError::NotFile(abs_path.to_string()));
+    }
+
+    if let Some(expected) = expected_modified_ms {
+        let current_ms = modified_ms_of(&std::fs::metadata(&target)?);
+        if current_ms != expected {
+            return Err(AppError::ExternalModified(format!(
+                "{abs_path} (on disk {current_ms}, expected {expected})"
+            )));
+        }
+    }
+
+    let target_encoding = match encoding {
+        Some(enc) if !enc.trim().is_empty() => enc.trim().to_string(),
+        // 前端 probeText 会上报探测到的编码；兜底按磁盘现状再嗅探一次。
+        _ => sniff_file(&target)?.1,
+    };
+
+    let bytes = encode_text_buffer(content, &target_encoding)?;
+    let written_bytes = bytes.len();
+    tokio::fs::write(&target, &bytes).await?;
+
+    let meta = std::fs::metadata(&target)?;
+    let line_count = if content.is_empty() {
+        0
+    } else {
+        content.split('\n').count()
+    };
+
+    Ok(WriteExternalResult {
+        size: meta.len(),
+        modified_ms: modified_ms_of(&meta),
+        encoding: target_encoding,
         line_count,
         written_bytes,
     })
@@ -879,6 +1039,124 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::UnsupportedEncoding(_)));
+    }
+
+    #[tokio::test]
+    async fn external_registry_gates_read_and_write_back() {
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let registry = ExternalDropRegistry::default();
+        let dropped = root.join("dropped.txt");
+        std::fs::write(&dropped, "hello external").unwrap();
+
+        // 未注册的路径一律拒绝读与写。
+        assert!(matches!(
+            registry.resolve_registered(&dropped.to_string_lossy()),
+            Err(AppError::ExternalNotRegistered(_))
+        ));
+        assert!(matches!(
+            read_external(&registry, dropped.to_string_lossy().as_ref(), u64::MAX).await,
+            Err(AppError::ExternalNotRegistered(_))
+        ));
+        assert!(matches!(
+            write_external(
+                &registry,
+                dropped.to_string_lossy().as_ref(),
+                "x",
+                Some("utf-8"),
+                None
+            )
+            .await,
+            Err(AppError::ExternalNotRegistered(_))
+        ));
+
+        // 注册要求路径存在且是文件；目录与不存在的路径被拒。
+        assert!(matches!(
+            registry.register(root.to_string_lossy().as_ref()),
+            Err(AppError::NotFile(_))
+        ));
+        assert!(matches!(
+            registry.register(&(root.join("missing.txt")).to_string_lossy()),
+            Err(AppError::InvalidPath(_))
+        ));
+
+        // 注册后读回：mtime 在 payload，字节与磁盘一致。
+        registry.register(dropped.to_string_lossy().as_ref()).unwrap();
+        let payload = read_external(&registry, dropped.to_string_lossy().as_ref(), u64::MAX)
+            .await
+            .unwrap();
+        assert!(payload.modified_ms > 0);
+        assert_eq!(payload.bytes, b"hello external");
+
+        // 注册后直接保存：编码往返写回原文件（UTF-16LE），结果带真实 meta。
+        let res = write_external(
+            &registry,
+            dropped.to_string_lossy().as_ref(),
+            "saved\n外部",
+            Some("utf-16le"),
+            Some(payload.modified_ms),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.encoding, "utf-16le");
+        assert_eq!(res.line_count, 2);
+        assert_eq!(res.written_bytes, 2 + "saved\n外部".encode_utf16().count() * 2);
+        assert_eq!(res.size, res.written_bytes as u64);
+        assert_eq!(std::fs::read(&dropped).unwrap()[..2], [0xFF, 0xFE]);
+
+        // 超过上限的文件在读取时被拒。
+        let err = read_external(&registry, dropped.to_string_lossy().as_ref(), 4)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::ExternalTooLarge(_)));
+
+        // 磁盘 mtime 与前端已知值不符（外部编辑器改过）：拒绝写入且内容不被覆盖。
+        let content_before = std::fs::read(&dropped).unwrap();
+        {
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&dropped)
+                .unwrap();
+            f.set_modified(UNIX_EPOCH + std::time::Duration::from_millis(1_234_567_890_123))
+                .unwrap();
+        }
+        let err = write_external(
+            &registry,
+            dropped.to_string_lossy().as_ref(),
+            "overwritten",
+            Some("utf-8"),
+            Some(res.modified_ms),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::ExternalModified(_)));
+        assert_eq!(std::fs::read(&dropped).unwrap(), content_before);
+
+        // 前端持有与磁盘一致的 mtime 时正常写回。
+        let res2 = write_external(
+            &registry,
+            dropped.to_string_lossy().as_ref(),
+            "fresh",
+            Some("utf-8"),
+            Some(1_234_567_890_123),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.written_bytes, 5);
+        assert_eq!(std::fs::read(&dropped).unwrap(), b"fresh");
+
+        // 注册过的文件被删除后再写回：canonicalize 失败，前端转另存为。
+        std::fs::remove_file(&dropped).unwrap();
+        let err = write_external(
+            &registry,
+            dropped.to_string_lossy().as_ref(),
+            "y",
+            Some("utf-8"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AppError::InvalidPath(_)));
     }
 
     #[test]

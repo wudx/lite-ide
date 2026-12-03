@@ -23,8 +23,10 @@ export function untitledDisplayNameOf(relPath: string): string {
 }
 
 /**
- * Buffers of either virtual namespace (untitled: / external:) have no file in
- * the project to write to: saving them means choosing a project path first.
+ * Buffers of either virtual namespace have no file in the project to write to.
+ * Untitled ones (and external ones without a captured origin path) are saved
+ * by choosing a project path first; external buffers with an origin path write
+ * straight back to their dropped file.
  */
 export function isVirtualPath(relPath: string): boolean {
   return isUntitledPath(relPath) || isExternalPath(relPath)
@@ -50,6 +52,12 @@ export interface DocumentBuffer {
   readOnlyReason: string | null
   /** In-memory only buffer not yet backed by a file on disk. */
   untitled: boolean
+  /**
+   * Absolute OS path a dropped external file came from (desktop drops only,
+   * null otherwise). Set for external buffers so saving writes back to the
+   * original file instead of going through save-as.
+   */
+  originPath: string | null
 }
 
 export interface EditorBufferEvents {
@@ -76,10 +84,18 @@ export interface EditorBufferService {
   createUntitled(): DocumentBuffer
   /**
    * Seeds an editable buffer for a dropped text file ("external:<n>" tab).
-   * It starts clean against the dropped snapshot and has no disk backing:
-   * like an untitled buffer it can only be saved by choosing a project path.
+   * It starts clean against the dropped snapshot and has no project file
+   * behind it: with a captured origin path (desktop drop) saving writes back
+   * to that file, otherwise it goes through save-as like an untitled buffer.
    */
   seedExternal(entry: ExternalFileEntry): DocumentBuffer
+  /**
+   * Saves an external buffer straight back to the original file it was
+   * dropped from (`originPath` required, backend must support the write).
+   * The tab stays in the external: namespace — unlike a save-as the buffer
+   * never becomes a project file.
+   */
+  saveExternalBuffer(relPath: string): Promise<boolean>
   reloadBuffer(relPath: string, maxBytes?: number): Promise<DocumentBuffer>
   updateContent(relPath: string, content: string, lineCount: number): void
   /**
@@ -235,13 +251,15 @@ export function createEditorBufferService(
       readOnly: ro.readOnly,
       readOnlyReason: ro.readOnlyReason,
       untitled: false,
+      originPath: null,
     }
   }
 
   async function saveBufferInternal(relPath: string): Promise<boolean> {
     const buf = buffers().get(relPath)
-    // Virtual paths have no disk file: untitled ones are always unsaved,
-    // external ones must first be saved under a chosen project path.
+    // Virtual paths have no project file to write; untitled ones and external
+    // ones without an origin path are saved by choosing a project path first
+    // (external buffers with an origin path go through saveExternalBuffer).
     if (!buf || buf.readOnly || buf.saving || isVirtualPath(relPath)) {
       return false
     }
@@ -274,6 +292,62 @@ export function createEditorBufferService(
       }))
 
       options.onMetaUpdated?.(res.meta)
+      return true
+    } catch (err) {
+      patchBuffer(relPath, (latest) => ({
+        ...latest,
+        saving: false,
+        saveError: err instanceof Error ? err.message : String(err),
+      }))
+      return false
+    }
+  }
+
+  async function saveExternalBufferInternal(relPath: string): Promise<boolean> {
+    const buf = buffers().get(relPath)
+    // Only an external buffer whose drop captured its original path — and a
+    // backend that supports writing back — can save without save-as.
+    if (
+      !buf ||
+      buf.readOnly ||
+      buf.saving ||
+      !buf.originPath ||
+      !backend.writeExternalFile
+    ) {
+      return false
+    }
+
+    const snapshot = buf.content
+    patchBuffer(relPath, (prev) => ({
+      ...prev,
+      saving: true,
+      saveError: null,
+    }))
+
+    try {
+      // diskModifiedMs 是上次已知的磁盘 mtime（drop 时采集，每次写回后回传）：
+      // 后端据此拒绝覆盖外部编辑器的改动（冲突经 saveError 落在缓冲上，
+      // 由上层转另存为兜底；无强制覆盖入口，重新拖入即刷新基线）。
+      const res = await backend.writeExternalFile(
+        buf.originPath,
+        snapshot,
+        buf.encoding,
+        buf.diskModifiedMs,
+      )
+
+      patchBuffer(relPath, (latest) => ({
+        ...latest,
+        savedContent: snapshot,
+        encoding: res.encoding,
+        diskModifiedMs: res.modifiedMs,
+        totalBytes: res.size,
+        loadedBytes: res.writtenBytes,
+        lineCount: latest.content === snapshot ? res.lineCount : latest.lineCount,
+        dirty: latest.content !== snapshot,
+        saving: false,
+        saveError: null,
+        conflict: 'none',
+      }))
       return true
     } catch (err) {
       patchBuffer(relPath, (latest) => ({
@@ -379,6 +453,7 @@ export function createEditorBufferService(
         readOnly: false,
         readOnlyReason: null,
         untitled: true,
+        originPath: null,
       }
       setBuffers((prev) => {
         const next = new Map(prev)
@@ -412,6 +487,7 @@ export function createEditorBufferService(
         readOnly: false,
         readOnlyReason: null,
         untitled: false,
+        originPath: entry.originPath,
       }
       setBuffers((prev) => {
         const next = new Map(prev)
@@ -419,6 +495,10 @@ export function createEditorBufferService(
         return next
       })
       return buf
+    },
+
+    async saveExternalBuffer(relPath: string): Promise<boolean> {
+      return saveExternalBufferInternal(relPath)
     },
 
     async reloadBuffer(
@@ -558,15 +638,18 @@ export function createEditorBufferService(
     },
 
     async saveAllDirty(): Promise<boolean> {
-      // Untitled and external buffers cannot be written without a
-      // user-chosen file name; callers route them through save-as instead.
+      // Untitled buffers cannot be written without a user-chosen file name;
+      // external buffers save directly when their drop captured an origin
+      // path, and stay out of this loop (save-as) when it did not.
       const targets = [...buffers().values()]
-        .filter((b) => b.dirty && !b.readOnly && !isVirtualPath(b.relPath))
+        .filter((b) => b.dirty && !b.readOnly && (!isVirtualPath(b.relPath) || !!b.originPath))
         .map((b) => b.relPath)
 
       let allOk = true
       for (const path of targets) {
-        const ok = await saveBufferInternal(path)
+        const ok = isExternalPath(path)
+          ? await saveExternalBufferInternal(path)
+          : await saveBufferInternal(path)
         if (!ok) allOk = false
       }
       return allOk

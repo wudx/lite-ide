@@ -29,10 +29,10 @@ interface TestFileRecord {
 }
 
 /** Mirrors the workbench drop handler: seed editable text, then open the tab. */
-async function dropText(scope: ProjectScope, content: string, name: string) {
+async function dropText(scope: ProjectScope, content: string, name: string, originPath?: string | null) {
   const entry = await scope
     .get(ExternalFilesKey)
-    .open(new File([content], name, { type: 'text/plain' }))
+    .open(new File([content], name, { type: 'text/plain' }), { originPath })
   if (canEditExternal(entry)) scope.get(EditorBufferKey).seedExternal(entry)
   scope.get(ProjectSelectionKey).openExternalTab(entry)
   return entry
@@ -478,6 +478,113 @@ describe('EditorBufferService', () => {
       dispose()
     }
   })
+
+  it('direct-saves external buffers with a captured origin path back to their file', async () => {
+    const env = createControllableBackend({})
+    const externalWrites: Array<{ absPath: string; content: string; encoding: string }> = []
+    const backend: WorkspaceBackend = {
+      ...env.backend,
+      async writeExternalFile(absPath, content, encoding = 'utf-8') {
+        externalWrites.push({ absPath, content, encoding })
+        const bytes = new TextEncoder().encode(content).length
+        return {
+          size: bytes,
+          modifiedMs: 5000,
+          encoding,
+          lineCount: content ? content.split('\n').length : 0,
+          writtenBytes: bytes,
+        }
+      },
+    }
+
+    const { buffers, dispose } = createRoot((d) => ({
+      buffers: createEditorBufferService('p1', backend),
+      dispose: d,
+    }))
+
+    try {
+      const store = createExternalFileStore()
+      // Anonymous drops keep the save-as semantics (originPath null).
+      const anonymousEntry = await store.open(new File(['plain'], 'a.txt'))
+      expect(anonymousEntry.originPath).toBeNull()
+      buffers.seedExternal(anonymousEntry)
+
+      const seeded = buffers.seedExternal(
+        await store.open(new File(['body'], 'notes.txt'), {
+          originPath: 'C:/Users/me/Desktop/notes.txt',
+        }),
+      )
+      expect(seeded.originPath).toBe('C:/Users/me/Desktop/notes.txt')
+
+      buffers.updateContent('external:2', 'body v2', 1)
+      expect(buffers.isDirty('external:2')).toBe(true)
+      expect(env.files.size).toBe(0)
+
+      expect(await buffers.saveExternalBuffer('external:2')).toBe(true)
+      expect(externalWrites).toEqual([
+        { absPath: 'C:/Users/me/Desktop/notes.txt', content: 'body v2', encoding: 'utf-8' },
+      ])
+      expect(buffers.isDirty('external:2')).toBe(false)
+      expect(buffers.getBuffer('external:2')?.savedContent).toBe('body v2')
+      expect(buffers.getBuffer('external:2')?.diskModifiedMs).toBe(5000)
+      expect(buffers.getBuffer('external:2')?.saveError).toBeNull()
+      // 仍停留在 external: 命名空间，项目后端全程未被触碰。
+      expect(buffers.hasBuffer('external:2')).toBe(true)
+      expect(env.files.size).toBe(0)
+
+      // 保存全部把带 originPath 的外部缓冲纳入；匿名外部缓冲依旧跳过。
+      buffers.updateContent('external:2', 'body v3', 1)
+      buffers.updateContent('external:1', 'anonymous edit', 1)
+      expect(await buffers.saveExternalBuffer('external:1')).toBe(false)
+      expect(await buffers.saveAllDirty()).toBe(true)
+      expect(externalWrites.map((w) => w.content)).toEqual(['body v2', 'body v3'])
+      expect(buffers.isDirty('external:1')).toBe(true)
+
+      // 写回失败：saveError 落在缓冲上并保持脏状态，供上层转另存为。
+      const failingBackend: WorkspaceBackend = {
+        ...env.backend,
+        async writeExternalFile() {
+          throw new Error('disk full')
+        },
+      }
+      const failing = createRoot((d) => ({
+        buffers: createEditorBufferService('p1', failingBackend),
+        dispose: d,
+      }))
+      try {
+        const store2 = createExternalFileStore()
+        const seeded2 = failing.buffers.seedExternal(
+          await store2.open(new File(['x'], 'b.txt'), { originPath: 'D:/b.txt' }),
+        )
+        failing.buffers.updateContent(seeded2.relPath, 'y', 1)
+        expect(await failing.buffers.saveExternalBuffer(seeded2.relPath)).toBe(false)
+        expect(failing.buffers.getBuffer(seeded2.relPath)?.saveError).toBe('disk full')
+        expect(failing.buffers.isDirty(seeded2.relPath)).toBe(true)
+      } finally {
+        failing.dispose()
+      }
+
+      // 后端没有写回能力：直接保存返回 false，saveAllDirty 如实报告失败。
+      const noCap = createRoot((d) => ({
+        buffers: createEditorBufferService('p1', { ...env.backend, writeExternalFile: undefined }),
+        dispose: d,
+      }))
+      try {
+        const store3 = createExternalFileStore()
+        const seeded3 = noCap.buffers.seedExternal(
+          await store3.open(new File(['x'], 'c.txt'), { originPath: 'E:/c.txt' }),
+        )
+        noCap.buffers.updateContent(seeded3.relPath, 'y', 1)
+        expect(await noCap.buffers.saveExternalBuffer(seeded3.relPath)).toBe(false)
+        expect(await noCap.buffers.saveAllDirty()).toBe(false)
+        expect(noCap.buffers.isDirty(seeded3.relPath)).toBe(true)
+      } finally {
+        noCap.dispose()
+      }
+    } finally {
+      dispose()
+    }
+  })
 })
 
 describe('ProjectSelectionService tabs & close-guards', () => {
@@ -632,6 +739,85 @@ describe('ProjectSelectionService tabs & close-guards', () => {
     expect(selection.selectedPath()).toBe('untitled:2')
     expect(selection.error()).toBeNull()
     expect(selection.fileMeta()?.mime).toBe('text/plain')
+
+    kernel.dispose()
+  })
+
+  it('routes dropped files with an origin path through direct save and close flows', async () => {
+    const env = createControllableBackend({})
+    const externalWrites: string[] = []
+    let failWrite = false
+    const backend: WorkspaceBackend = {
+      ...env.backend,
+      async registerExternalPath() {},
+      async writeExternalFile(absPath, content) {
+        if (failWrite) throw new Error('origin file vanished')
+        externalWrites.push(`${absPath}=${content}`)
+        return {
+          size: new TextEncoder().encode(content).length,
+          modifiedMs: 900,
+          encoding: 'utf-8',
+          lineCount: 1,
+          writtenBytes: new TextEncoder().encode(content).length,
+        }
+      },
+    }
+    const kernel = createWorkbenchKernel(backend)
+    const dialogs = kernel.get(ConfirmDialogKey)
+    const scope = await kernel.openProject('/test-external-direct')
+    const selection = scope.get(ProjectSelectionKey)
+    const buffers = scope.get(EditorBufferKey)
+
+    await dropText(scope, 'dropped body', 'notes.txt', 'C:/Users/me/Desktop/notes.txt')
+    buffers.updateContent('external:1', 'dropped body v2', 1)
+
+    // Ctrl+S 直接写回原文件：不弹另存为，也不写项目文件。
+    expect(await requestSaveFile(kernel, scope, 'external:1')).toBe('external:1')
+    expect(externalWrites).toEqual(['C:/Users/me/Desktop/notes.txt=dropped body v2'])
+    expect(selection.pendingSaveAs()).toBeNull()
+    expect(env.files.size).toBe(0)
+
+    // 写回失败：Ctrl+S 落到另存为弹层并带上错误信息。
+    buffers.updateContent('external:1', 'dropped body v3', 1)
+    failWrite = true
+    expect(await requestSaveFile(kernel, scope, 'external:1')).toBeNull()
+    expect(selection.pendingSaveAs()).toBe('external:1')
+    expect(selection.pendingSaveAsError()).toBe('origin file vanished')
+    selection.cancelSaveAs()
+    failWrite = false
+
+    // 关闭脏外部页签选"保存"：直接写回后页签关闭，全程无另存为弹层。
+    const closePromise = requestCloseTab(kernel, scope, 'external:1')
+    expect(dialogs.current()?.request.title).toBe('Unsaved Changes')
+    dialogs.dismiss('save')
+    expect(await closePromise).toBe(true)
+    expect(externalWrites).toEqual([
+      'C:/Users/me/Desktop/notes.txt=dropped body v2',
+      'C:/Users/me/Desktop/notes.txt=dropped body v3',
+    ])
+    expect(selection.openTabs().length).toBe(0)
+    expect(buffers.hasBuffer('external:1')).toBe(false)
+    expect(scope.get(ExternalFilesKey).getEntry('external:1')).toBeUndefined()
+
+    // 关项目：写回失败时中止关闭并转另存为弹层；成功时直接写回并关掉项目。
+    await dropText(scope, 'project-close body', 'close.txt', 'C:/Users/me/Desktop/close.txt')
+    buffers.updateContent('external:2', 'project-close v2', 1)
+    failWrite = true
+    const projFail = requestCloseProject(kernel, scope)
+    expect(dialogs.current()).toBeTruthy()
+    dialogs.dismiss('save')
+    expect(await projFail).toBe(false)
+    expect(selection.pendingSaveAs()).toBe('external:2')
+    expect(selection.pendingSaveAsError()).toBe('origin file vanished')
+    selection.cancelSaveAs()
+
+    failWrite = false
+    const projOk = requestCloseProject(kernel, scope)
+    expect(dialogs.current()).toBeTruthy()
+    dialogs.dismiss('save')
+    expect(await projOk).toBe(true)
+    expect(externalWrites).toContain('C:/Users/me/Desktop/close.txt=project-close v2')
+    expect(kernel.projects().length).toBe(0)
 
     kernel.dispose()
   })

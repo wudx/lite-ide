@@ -654,8 +654,10 @@ export function PreviewHost(props: PreviewHostProps) {
                       </button>
                     </Show>
 
-                    {/* Saving a dropped file goes through save-as into the
-                        project; untitled buffers keep using Ctrl+S / close. */}
+                    {/* Saving a dropped file writes back to its origin file
+                        when the drop captured that path, otherwise it goes
+                        through save-as into the project; untitled buffers
+                        keep using Ctrl+S / close. */}
                     <Show when={buf().dirty && !buf().untitled}>
                       <button
                         type="button"
@@ -671,13 +673,14 @@ export function PreviewHost(props: PreviewHostProps) {
                       </button>
                     </Show>
 
-                    {/* An external buffer is not saved into the project until
-                        it gets a path via save-as, so never call it saved. */}
+                    {/* Call an external buffer saved only when its drop
+                        captured the origin file; anonymous drops (browser)
+                        have no disk copy to be in sync with. */}
                     <Show
                       when={
                         !buf().dirty &&
                         !buf().readOnly &&
-                        !externalEntry() &&
+                        (!externalEntry() || !!buf().originPath) &&
                         activeProvider()?.editable === true
                       }
                     >

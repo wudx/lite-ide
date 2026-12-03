@@ -36,6 +36,11 @@ export interface ExternalFileEntry {
   encoding: string
   truncated: boolean
   lineCount: number
+  /**
+   * Absolute OS path captured at drop time (desktop native drag-drop events
+   * only; browser drops stay anonymous and save through save-as instead).
+   */
+  originPath: string | null
 }
 
 /**
@@ -49,7 +54,7 @@ export function canEditExternal(entry: ExternalFileEntry | undefined): boolean {
 export interface ExternalFileStore {
   readonly entries: Accessor<ReadonlyMap<string, ExternalFileEntry>>
   getEntry(relPath: string): ExternalFileEntry | undefined
-  open(file: File): Promise<ExternalFileEntry>
+  open(file: File, options?: { originPath?: string | null }): Promise<ExternalFileEntry>
   /** Drop the entry behind an external: tab once its tab is closed (no-op for other paths). */
   release(relPath: string): void
 }
@@ -175,7 +180,7 @@ export function createExternalFileStore(): ExternalFileStore {
       return entries().get(relPath)
     },
 
-    async open(file: File): Promise<ExternalFileEntry> {
+    async open(file: File, options?: { originPath?: string | null }): Promise<ExternalFileEntry> {
       const media = mediaKindOf(file.name, file.type)
       const probe = media ? NOT_TEXT : await probeText(file)
       const kind: ExternalFileKind = media ?? (probe.isText ? 'text' : 'binary')
@@ -192,6 +197,7 @@ export function createExternalFileStore(): ExternalFileStore {
         encoding: kind === 'text' ? probe.encoding : '',
         truncated: kind === 'text' ? probe.truncated : false,
         lineCount: kind === 'text' ? probe.lineCount : 0,
+        originPath: options?.originPath ?? null,
       }
       setEntries((prev) => {
         const next = new Map(prev)

@@ -24,6 +24,15 @@ pub enum AppError {
     #[error("unsupported text encoding for writing: {0}")]
     UnsupportedEncoding(String),
 
+    #[error("external path not registered from a drop: {0}")]
+    ExternalNotRegistered(String),
+
+    #[error("external file changed on disk since it was opened: {0}")]
+    ExternalModified(String),
+
+    #[error("external file too large to open from a drop: {0}")]
+    ExternalTooLarge(String),
+
     #[error("invalid file or folder name: {0}")]
     InvalidName(String),
 
@@ -64,6 +73,9 @@ impl AppError {
             Self::NotFile(_) => "NOT_FILE",
             Self::AlreadyExists(_) => "ALREADY_EXISTS",
             Self::UnsupportedEncoding(_) => "UNSUPPORTED_ENCODING",
+            Self::ExternalNotRegistered(_) => "EXTERNAL_NOT_REGISTERED",
+            Self::ExternalModified(_) => "EXTERNAL_MODIFIED",
+            Self::ExternalTooLarge(_) => "EXTERNAL_TOO_LARGE",
             Self::InvalidName(_) => "INVALID_NAME",
             Self::Io(_) => "IO_ERROR",
             Self::Watch(_) => "WATCH_ERROR",

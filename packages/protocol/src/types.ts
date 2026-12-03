@@ -41,6 +41,19 @@ export interface WriteTextResult {
   writtenBytes: number
 }
 
+/**
+ * Result of writing text back to a dropped file's original absolute path.
+ * Unlike {@link WriteTextResult} it carries no project-scoped FileMeta: the
+ * file lives outside any project root.
+ */
+export interface WriteExternalResult {
+  size: number
+  modifiedMs: number
+  encoding: string
+  lineCount: number
+  writtenBytes: number
+}
+
 export interface FsDelta {
   projectId: string
   affectedDirs: string[]
@@ -398,6 +411,42 @@ export interface WorkspaceBackend extends Partial<TerminalCapabilities> {
    */
   revealInFileManager?(projectId: string, relPath: string): Promise<void>
 
+  // ---- Dropped external files (app-level, optional like pickSavePath) ----
+
+  /**
+   * Registers a drag-dropped file's absolute path for this app session so it
+   * may afterwards be read ({@link readExternal}) and written back
+   * ({@link writeExternalFile}). Desktop backends implement it; browser/demo
+   * backends keep an in-memory set so the direct-save flow stays testable.
+   */
+  registerExternalPath?(absPath: string): Promise<void>
+  /**
+   * Desktop-only: reads a registered drop path's bytes to build the in-memory
+   * File behind an external tab. The raw payload packs the file's mtime (u64
+   * little-endian) ahead of the file bytes, so invoke resolves an ArrayBuffer
+   * without base64 overhead.
+   */
+  readExternal?(absPath: string): Promise<ArrayBuffer>
+  /**
+   * Writes text back to a registered drop path's original file (direct save of
+   * an editable external buffer). Backends without it leave external buffers on
+   * the save-as flow. When `expectedModifiedMs` is provided, desktop backends
+   * refuse to write once the file changed on disk since that timestamp, so an
+   * external editor's changes are never silently overwritten; browser/demo
+   * backends may ignore it (their files are memory snapshots).
+   */
+  writeExternalFile?(
+    absPath: string,
+    content: string,
+    encoding?: string,
+    expectedModifiedMs?: number,
+  ): Promise<WriteExternalResult>
+  /**
+   * Browser/demo backends only: resolves a constructed File's fake origin path
+   * (dropped OS files carry none). Desktop uses native drag-drop events for
+   * real paths instead; absent here, drops stay anonymous and save-as applies.
+   */
+  getDroppedFilePath?(file: File): string | null
   // ---- External plugin management (app-level, optional like pickSavePath) ----
 
   /** Installed external plugins; absent when the backend lacks plugin support. */

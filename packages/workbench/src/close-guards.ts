@@ -306,11 +306,13 @@ async function confirmAndCloseTabs(
 }
 
 /**
- * Saves one open buffer: regular files write in place, while untitled and
- * external buffers go through save-as (native dialog on desktop, inline
- * popover in the browser). Resolves to the project path the buffer lives at
- * afterwards — the chosen path after a save-as — or null when nothing was
- * saved, so close flows abort cleanly.
+ * Saves one open buffer: regular files write in place, external buffers with
+ * a captured origin path write straight back to their dropped file (a failed
+ * write falls back to the save-as popover so the content stays rescuable),
+ * and untitled / anonymous external buffers go through save-as (native
+ * dialog on desktop, inline popover in the browser). Resolves to the project
+ * path the buffer lives at afterwards — the chosen path after a save-as — or
+ * null when nothing was saved, so close flows abort cleanly.
  */
 export async function requestSaveFile(
   kernel: AppKernel,
@@ -322,6 +324,18 @@ export async function requestSaveFile(
   const dialogs = kernel.tryGet(ConfirmDialogKey)
   const buf = buffers?.getBuffer(relPath)
   if (!buf || !buffers || buf.readOnly || buf.saving) {
+    return null
+  }
+
+  if (isExternalPath(relPath) && buf.originPath && kernel.get(WorkspaceBackendKey).writeExternalFile) {
+    if (await buffers.saveExternalBuffer(relPath)) {
+      return relPath
+    }
+    // 写回失败（原文件被删/移动等）：连同错误一起转另存为弹层，
+    // 用户可以换一个项目内路径把内容救回来。
+    scope
+      .get(ProjectSelectionKey)
+      .requestSaveAs(relPath, buffers.getBuffer(relPath)?.saveError ?? undefined)
     return null
   }
 
@@ -420,10 +434,13 @@ export async function requestCloseTab(
     if (choice === 'cancel') return false
     if (choice === 'save') {
       // A save-as moves the tab to its new project path: close that one.
+      // A direct write-back (external buffer with an origin path) keeps the
+      // external tab: close it and drop the spent dropped-file snapshot.
       const savedPath = await requestSaveFile(kernel, scope, relPath)
       if (!savedPath) return false
       await selection.closeTab(savedPath)
       buffers?.discardBuffer(savedPath)
+      scope.tryGet(ExternalFilesKey)?.release(savedPath)
       return true
     }
   }
@@ -487,13 +504,14 @@ export async function requestCloseProject(
 
     if (choice === 'cancel') return false
     if (choice === 'save' && buffers) {
-      // Untitled and external buffers need a user-chosen name; open the
-      // native save dialog (or popover) for each and abort the close instead
-      // of dropping changes.
+      // Virtual buffers go through requestSaveFile: external ones with a
+      // captured origin path write straight back to their file, untitled ones
+      // (and anonymous external ones) open the native save dialog (or inline
+      // popover) for each and abort the close instead of dropping changes.
       for (;;) {
         const virtualDirty = [...buffers.dirtyPaths()].find((p) => isVirtualPath(p))
         if (!virtualDirty) break
-        const saved = await requestUntitledSave(kernel, scope, virtualDirty)
+        const saved = await requestSaveFile(kernel, scope, virtualDirty)
         if (!saved) return false
       }
       const ok = await buffers.saveAllDirty()
@@ -547,10 +565,12 @@ export async function requestCloseWindow(kernel: AppKernel): Promise<boolean> {
     for (const scope of kernel.projects()) {
       const buffers = scope.tryGet(EditorBufferKey)
       if (!buffers || !buffers.hasDirtyFiles()) continue
+      // Same routing as requestCloseProject: external buffers with an origin
+      // path save in place, the rest via save-as (aborting the close on cancel).
       for (;;) {
         const virtualDirty = [...buffers.dirtyPaths()].find((p) => isVirtualPath(p))
         if (!virtualDirty) break
-        const saved = await requestUntitledSave(kernel, scope, virtualDirty)
+        const saved = await requestSaveFile(kernel, scope, virtualDirty)
         if (!saved) return false
       }
       const ok = await buffers.saveAllDirty()
