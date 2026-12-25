@@ -604,6 +604,11 @@ pub async fn read_blob(
         if normalized.contains("does not exist")
             || normalized.contains("not a valid object name")
             || normalized.contains("invalid object name")
+            // Newer git spells "absent from the snapshot" as "exists on disk,
+            // but not in '<rev>'" when the worktree still has the file — the
+            // staged diff of a newly added file reads `HEAD:<path>` before any
+            // commit has it.
+            || normalized.contains("exists on disk, but not in")
         {
             return Ok(None);
         }
@@ -1999,6 +2004,12 @@ mod repo_tests {
         assert!(read_blob(&root, "HEAD", "missing.xlsx").await.unwrap().is_none());
         assert!(read_blob(&root, ":0", "missing.xlsx").await.unwrap().is_none());
         assert!(read_blob(&root, "worktree", "missing.xlsx").await.unwrap().is_none());
+
+        // Same for a file sitting on disk but absent from HEAD (newly added,
+        // not yet committed): newer git words this "exists on disk, but not
+        // in 'HEAD'" — the staged diff of a new image/xlsx reads this blob.
+        std::fs::write(root.join("new.png"), b"new image bytes").unwrap();
+        assert!(read_blob(&root, "HEAD", "new.png").await.unwrap().is_none());
 
         // The revision allow-list rejects anything else.
         let err = read_blob(&root, "HEAD~1", "book.xlsx").await.unwrap_err();
